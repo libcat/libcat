@@ -462,6 +462,85 @@ TEST(cat_interrupt, a_waiter_without_its_own_handle_keeps_the_loop_alive)
     cat_interrupt_source_clear();
 }
 
+/* A byte that arrived before the wait began belongs to a handler that already
+ * ran. It must not end the next wait, which would report an interrupt for a
+ * signal that has nothing left to interrupt */
+TEST(cat_interrupt, a_byte_from_an_idle_round_does_not_end_the_next_wait)
+{
+    struct row_s {
+        cat_interrupt_waiter_t waiter;
+        int wake_count;
+    };
+
+    interrupt_pipe_s pipe;
+    ASSERT_TRUE(pipe.open());
+    ASSERT_TRUE(cat_interrupt_source_set(pipe.fds[0]));
+
+    row_s *row = new row_s();
+    DEFER(delete row);
+    DEFER(cat_interrupt_source_clear());
+    row->wake_count = 0;
+    row->waiter.wake = [](cat_interrupt_waiter_t *waiter) {
+        row_s *self = cat_container_of(waiter, row_s, waiter);
+        self->wake_count++;
+    };
+
+    /* the byte arrives while no waiter is registered, and the loop does not run
+     * between the write and the registration */
+    ASSERT_TRUE(pipe.write_byte());
+
+    cat_interrupt_waiter_register(&row->waiter);
+    ASSERT_EQ(cat_time_delay(50), CAT_RET_OK);
+    cat_interrupt_waiter_unregister(&row->waiter);
+
+    /* the wait ran to its end instead of returning at once */
+    ASSERT_EQ(row->wake_count, 0);
+}
+
+/* A byte that arrives while a waiter is registered belongs to that waiter.
+ * Registering another waiter must not consume it, or the first waiter loses the
+ * signal it was waiting for and sleeps until its timeout */
+TEST(cat_interrupt, a_new_waiter_keeps_the_byte_of_a_registered_one)
+{
+    struct row_s {
+        cat_interrupt_waiter_t waiter;
+        int wake_count;
+    };
+
+    interrupt_pipe_s pipe;
+    ASSERT_TRUE(pipe.open());
+    ASSERT_TRUE(cat_interrupt_source_set(pipe.fds[0]));
+
+    row_s *first = new row_s();
+    DEFER(delete first);
+    row_s *second = new row_s();
+    DEFER(delete second);
+    /* the clear runs before the deletes, so a failed assertion never leaves a
+     * registered waiter behind */
+    DEFER(cat_interrupt_source_clear());
+    first->wake_count = 0;
+    second->wake_count = 0;
+    first->waiter.wake = [](cat_interrupt_waiter_t *waiter) {
+        row_s *self = cat_container_of(waiter, row_s, waiter);
+        self->wake_count++;
+    };
+    second->waiter.wake = first->waiter.wake;
+
+    /* the first waiter is registered before the byte arrives */
+    cat_interrupt_waiter_register(&first->waiter);
+    ASSERT_TRUE(pipe.write_byte());
+
+    /* a second waiter registers before the loop reaches the poll phase */
+    cat_interrupt_waiter_register(&second->waiter);
+    cat_interrupt_waiter_unregister(&second->waiter);
+
+    ASSERT_EQ(cat_time_delay(50), CAT_RET_OK);
+
+    /* the byte belonged to the first waiter */
+    ASSERT_EQ(first->wake_count, 1);
+    cat_interrupt_waiter_unregister(&first->waiter);
+}
+
 TEST(cat_interrupt, a_source_wakes_a_registered_waiter)
 {
     interrupt_pipe_s pipe;
