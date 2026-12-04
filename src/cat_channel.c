@@ -149,14 +149,14 @@ static cat_always_inline void cat_channel_unbuffered_push_data(cat_channel_t *ch
     cat_data_t *out = channel->u.unbuffered.data.out;
     CAT_ASSERT(cat_channel_unbuffered_is_pushable(channel));
     CAT_ASSERT(in != NULL);
-    /* copy data to the pop side and make it NULL (let it know that we are done) */
+    /* Clear the transfer state first because the dtor can re-enter the channel. */
+    channel->u.unbuffered.data.out = NULL;
+    channel->u.unbuffered.able.push = cat_false;
     if (out != NULL) {
         memcpy(out, in, channel->data_size);
     } else if (channel->dtor != NULL) {
         channel->dtor(in);
     }
-    channel->u.unbuffered.data.out = NULL;
-    channel->u.unbuffered.able.push = cat_false;
 }
 
 static cat_always_inline void cat_channel_unbuffered_pop_data(cat_channel_t *channel, cat_data_t *out)
@@ -164,14 +164,14 @@ static cat_always_inline void cat_channel_unbuffered_pop_data(cat_channel_t *cha
     const cat_data_t *in = channel->u.unbuffered.data.in;
     CAT_ASSERT(cat_channel_unbuffered_is_popable(channel));
     CAT_ASSERT(in != NULL);
-    /* copy data to the pop side and make it NULL (let it know that we are done) */
+    /* Clear the transfer state first because the dtor can re-enter the channel. */
+    channel->u.unbuffered.data.in = NULL;
+    channel->u.unbuffered.able.pop = cat_false;
     if (out != NULL) {
         memcpy(out, in, channel->data_size);
     } else if (channel->dtor != NULL) {
         channel->dtor(in);
     }
-    channel->u.unbuffered.data.in = NULL;
-    channel->u.unbuffered.able.pop = cat_false;
 }
 
 static cat_always_inline void cat_channel_unbuffered_notify_consumer(cat_channel_t *channel, const cat_data_t *data)
@@ -298,13 +298,15 @@ static cat_always_inline void cat_channel_buffered_pop_data(cat_channel_t *chann
 
     bucket = cat_queue_front_data(&channel->u.buffered.storage, cat_channel_bucket_t, node);
     cat_queue_remove(&bucket->node);
+    /* the dtor can enter the channel again, so the removal must be visible to it
+     * before it runs */
+    channel->length--;
     if (data != NULL) {
         memcpy(data, bucket->data, channel->data_size);
     } else if (channel->dtor != NULL) {
         channel->dtor(bucket->data);
     }
     cat_free(bucket);
-    channel->length--;
 }
 
 static cat_always_inline void cat_channel_notify_possible_consumer(cat_channel_t *channel)
@@ -466,11 +468,13 @@ CAT_API void cat_channel_cleanup(cat_channel_t *channel)
         cat_channel_bucket_t *bucket;
         while ((bucket = cat_queue_front_data(storage, cat_channel_bucket_t, node))) {
             cat_queue_remove(&bucket->node);
+            /* the dtor can enter the channel again, so the removal must be visible
+             * to it before it runs */
+            channel->length--;
             if (dtor != NULL) {
                 dtor(bucket->data);
             }
             cat_free(bucket);
-            channel->length--;
         }
     }
 

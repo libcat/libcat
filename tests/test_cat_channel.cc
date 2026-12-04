@@ -761,3 +761,137 @@ TEST(cat_channel_select, pop_after_closed)
 }
 
 /* }}} channel select test */
+
+namespace {
+
+struct channel_dtor_state_s {
+    cat_channel_t *channel;
+    int calls;
+    cat_bool_t inner_ret;
+    size_t inner_value;
+} channel_dtor_state;
+
+void channel_dtor_pop_again(const cat_data_t *data)
+{
+    (void) data;
+    channel_dtor_state.calls++;
+    channel_dtor_state.inner_ret =
+        cat_channel_pop(channel_dtor_state.channel, &channel_dtor_state.inner_value, 0);
+}
+
+} // namespace
+
+TEST(cat_channel, pop_from_the_dtor_finds_a_drained_channel)
+{
+    cat_channel_t *channel, _channel;
+    size_t data = 7;
+
+    channel = cat_channel_create(&_channel, 1, sizeof(size_t), nullptr);
+    DEFER(cat_channel_cleanup(channel));
+
+    channel_dtor_state = {channel, 0, cat_true, 0};
+    cat_channel_set_dtor(channel, channel_dtor_pop_again);
+
+    ASSERT_TRUE(cat_channel_push(channel, &data, 0));
+    ASSERT_TRUE(cat_channel_pop(channel, nullptr, 0));
+
+    /* the dtor saw the drained channel, so its pop found nothing to read */
+    ASSERT_EQ(channel_dtor_state.calls, 1);
+    ASSERT_FALSE(channel_dtor_state.inner_ret);
+    ASSERT_EQ(cat_channel_get_length(channel), 0);
+}
+
+TEST(cat_channel, pop_from_the_dtor_during_cleanup_finds_a_drained_channel)
+{
+    cat_channel_t *channel, _channel;
+    size_t data = 7;
+
+    channel = cat_channel_create(&_channel, 1, sizeof(size_t), nullptr);
+    channel_dtor_state = {channel, 0, cat_true, 0};
+    cat_channel_set_dtor(channel, channel_dtor_pop_again);
+
+    ASSERT_TRUE(cat_channel_push(channel, &data, 0));
+
+    /* the drain loop runs the dtor while the channel is already closed */
+    cat_channel_cleanup(channel);
+
+    ASSERT_EQ(channel_dtor_state.calls, 1);
+    ASSERT_FALSE(channel_dtor_state.inner_ret);
+}
+
+TEST(cat_channel, unbuffered_push_dtor_sees_cleared_transfer_state)
+{
+    cat_channel_t *channel, _channel;
+    size_t first = 11;
+    size_t second = 22;
+
+    channel = cat_channel_create(&_channel, 0, sizeof(size_t), nullptr);
+    ASSERT_NE(channel, nullptr);
+    DEFER(cat_channel_cleanup(channel));
+
+    channel_dtor_state = {channel, 0, cat_false, 0};
+    cat_channel_set_dtor(channel, [](const cat_data_t *data) {
+        channel_dtor_state.calls++;
+        if (channel_dtor_state.calls == 1 && *(const size_t *) data == 11) {
+            channel_dtor_state.inner_ret =
+                cat_channel_pop(channel_dtor_state.channel, &channel_dtor_state.inner_value, TEST_IO_TIMEOUT);
+        }
+    });
+
+    wait_group wg;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        ASSERT_TRUE(cat_channel_push(channel, &first, TEST_IO_TIMEOUT));
+    });
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        ASSERT_TRUE(cat_channel_push(channel, &second, TEST_IO_TIMEOUT));
+    });
+
+    ASSERT_TRUE(cat_channel_pop(channel, nullptr, TEST_IO_TIMEOUT));
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_EQ(channel_dtor_state.calls, 1);
+    ASSERT_TRUE(channel_dtor_state.inner_ret);
+    ASSERT_EQ(channel_dtor_state.inner_value, second);
+}
+
+TEST(cat_channel, unbuffered_pop_dtor_sees_cleared_transfer_state)
+{
+    cat_channel_t *channel, _channel;
+    size_t first = 33;
+    size_t second = 44;
+    size_t received = 0;
+
+    channel = cat_channel_create(&_channel, 0, sizeof(size_t), nullptr);
+    ASSERT_NE(channel, nullptr);
+    DEFER(cat_channel_cleanup(channel));
+
+    channel_dtor_state = {channel, 0, cat_false, second};
+    cat_channel_set_dtor(channel, [](const cat_data_t *data) {
+        channel_dtor_state.calls++;
+        if (channel_dtor_state.calls == 1 && *(const size_t *) data == 33) {
+            channel_dtor_state.inner_ret =
+                cat_channel_push(channel_dtor_state.channel, &channel_dtor_state.inner_value, TEST_IO_TIMEOUT);
+        }
+    });
+
+    wait_group wg;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        ASSERT_TRUE(cat_channel_pop(channel, nullptr, TEST_IO_TIMEOUT));
+    });
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        ASSERT_TRUE(cat_channel_pop(channel, &received, TEST_IO_TIMEOUT));
+    });
+
+    ASSERT_TRUE(cat_channel_push(channel, &first, TEST_IO_TIMEOUT));
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_EQ(channel_dtor_state.calls, 1);
+    ASSERT_TRUE(channel_dtor_state.inner_ret);
+    ASSERT_EQ(received, second);
+}
