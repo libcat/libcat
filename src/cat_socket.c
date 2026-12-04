@@ -126,7 +126,12 @@ CAT_API cat_errno_t cat_sockaddr_get_address_silent(const cat_sockaddr_t *addres
         }
         case AF_LOCAL: {
             const char *path = ((cat_sockaddr_local_t *) address)->sl_path;
-            size_t length = address_length - CAT_SOCKADDR_HEADER_LENGTH;
+            size_t length;
+
+            if (unlikely(address_length < (cat_socklen_t) CAT_SOCKADDR_HEADER_LENGTH)) {
+                return CAT_EINVAL;
+            }
+            length = address_length - CAT_SOCKADDR_HEADER_LENGTH;
             cat_bool_t is_lan = cat_sockaddr_is_linux_abstract_name(path, length);
             if (!is_lan) {
                 /* Notice: syscall always add '\0' to the end of path and return length + 1,

@@ -3106,3 +3106,16 @@ TEST(cat_socket, close_keeps_pending_accept_of_other_handle)
     ASSERT_TRUE(accept_group(TEST_IO_TIMEOUT));
     ASSERT_TRUE(accept_done);
 }
+
+TEST(cat_socket, sockaddr_get_address_rejects_a_local_address_shorter_than_the_header)
+{
+    cat_sockaddr_union_t address;
+    /* no terminator anywhere, so a length underflow would run past the structure */
+    memset(&address, 'A', sizeof(address));
+    address.common.sa_family = AF_LOCAL;
+    char buffer[64];
+    size_t buffer_size = sizeof(buffer);
+
+    ASSERT_FALSE(cat_sockaddr_get_address(&address.common, 1, buffer, &buffer_size));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+}
