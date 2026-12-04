@@ -17,6 +17,39 @@
 #include "test.h"
 
 #ifdef CAT_SSL
+/* A CA file that can not be loaded, with no load_ca callback to fall back on, is
+ * a configuration error. The socket must report it before any TLS record, not
+ * carry on with an empty trust store */
+TEST(cat_socket, crypto_rejects_a_missing_ca_file_without_a_fallback)
+{
+    cat_socket_t server, client, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(if (cat_socket_is_available(&client)) { cat_socket_close(&client); });
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_sock_port(&server)));
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(cat_socket_close(&connection));
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    cat_socket_crypto_options_t options;
+    cat_socket_crypto_options_init(&options, cat_true);
+    options.verify_peer = cat_true;
+    options.verify_peer_name = cat_false;
+    options.ca_file = "/nonexistent/libcat_missing_ca.pem";
+
+    ASSERT_FALSE(cat_socket_enable_crypto(&client, &options));
+
+    /* the configuration failed, so the TCP stream is still plain */
+    char buffer[CAT_STRLEN("plain")];
+    ASSERT_TRUE(cat_socket_send(&client, CAT_STRL("plain")));
+    ASSERT_EQ(cat_socket_read(&connection, buffer, sizeof(buffer)), (ssize_t) sizeof(buffer));
+    ASSERT_EQ(std::string(buffer, sizeof(buffer)), "plain");
+}
+
 TEST(cat_socket, crypto_configuration_errors_preserve_tcp)
 {
     enum class failure {

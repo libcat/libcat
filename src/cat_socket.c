@@ -2314,7 +2314,9 @@ static cat_bool_t cat_socket_enable_crypto_impl(cat_socket_t *socket, const cat_
         }
         if (ioptions.ca_file != NULL || ioptions.ca_path != NULL) {
             if (!cat_ssl_context_load_verify_locations(context, ioptions.ca_file, ioptions.ca_path)) {
-                if (ioptions.load_ca && !ioptions.load_ca(context, &ioptions)) {
+                /* the callback is the fallback, so a missing or failing one is an
+                 * error rather than a silent continue with an empty trust store */
+                if (ioptions.load_ca == NULL || !ioptions.load_ca(context, &ioptions)) {
                     goto _setup_error;
                 }
             }
