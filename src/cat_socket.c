@@ -3690,6 +3690,9 @@ static cat_bool_t cat_socket_internal_write_raw(
             cat_update_last_error_with_previous("Socket write wait failed");
             goto _out;
         }
+    } else if (request != socket_i->cache.write_request) {
+        /* the submit failed, so no callback will own the request */
+        cat_free(request);
     }
     ret = error == 0;
     if (unlikely(!ret)) {

@@ -421,3 +421,78 @@ TEST(cat_socket, close_during_sendfile_transfer_releases_allocated_socket)
     ASSERT_EQ(error, CAT_ECANCELED);
 }
 #endif
+
+TEST(cat_socket, a_failed_submit_does_not_leak_its_write_request)
+{
+    cat_socket_t server, client, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(cat_socket_close(&client));
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_sock_port(&server)));
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(cat_socket_close(&connection));
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    /* one write parks because the peer does not read */
+    std::string big(8 << 20, 'x');
+    cat_socket_write_vector_t parked = cat_socket_write_vector_init(big.data(), big.size());
+    wait_group wg;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        (void) cat_socket_write_ex(&client, &parked, 1, 200);
+    });
+    ASSERT_EQ(cat_time_delay(20), CAT_RET_OK);
+
+    /* libuv rejects an empty vector at once, so this reaches the failure path
+     * while the first write still owns the flag */
+    cat_socket_write_vector_t empty = cat_socket_write_vector_init("", 0);
+    ASSERT_FALSE(cat_socket_write(&client, &empty, 0));
+
+    wg();
+}
+
+/* A request that the submit handed to the stream belongs to it from then on.
+ * The wait reports the failure of the write, and releasing the request here
+ * would hand it to the callback a second time. */
+TEST(cat_socket, a_failed_async_write_keeps_the_request_with_the_stream)
+{
+    cat_socket_t server, client, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(if (cat_socket_is_available(&client)) { cat_socket_close(&client); });
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_sock_port(&server)));
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); });
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    /* the second writer takes a request of its own, because the first one holds
+     * the cached one */
+    std::string big(8 << 20, 'A');
+    cat_socket_write_vector_t vec = cat_socket_write_vector_init(big.data(), big.size());
+    wait_group wg;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        (void) cat_socket_write_ex(&client, &vec, 1, 2000);
+    });
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        (void) cat_socket_write_ex(&client, &vec, 1, 2000);
+    });
+    ASSERT_EQ(cat_time_delay(20), CAT_RET_OK);
+
+    /* closing both ends fails the writes that are still queued */
+    ASSERT_TRUE(cat_socket_close(&connection));
+    ASSERT_TRUE(cat_socket_close(&client));
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+}
