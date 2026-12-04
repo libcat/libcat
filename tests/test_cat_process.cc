@@ -711,6 +711,37 @@ TEST(cat_process, run_rejects_a_negative_stdio_count)
     ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
 }
 
+TEST(cat_process, close_an_exited_process_refuses_the_second_close)
+{
+#ifdef CAT_OS_WIN
+    const char *args[] = { "cmd.exe", "/c", "exit", "0", NULL };
+#else
+    const char *args[] = { "/bin/true", NULL };
+    if (!file_exists(args[0])) {
+        args[0] = "/usr/bin/true";
+    }
+    if (!file_exists(args[0])) {
+        GTEST_SKIP() << "true is not available";
+    }
+#endif
+    cat_process_options_t options = { nullptr };
+    options.file = args[0];
+    options.args = args;
+
+    cat_process_t *process;
+    ASSERT_NE(process = cat_process_run(&options), nullptr);
+    ASSERT_TRUE(cat_process_wait_ex(process, TEST_IO_TIMEOUT));
+
+    /* the first close hands the handle to the loop, the second must not close it
+     * again */
+    ASSERT_TRUE(cat_process_close(process));
+    ASSERT_FALSE(cat_process_close(process));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+
+    /* let the loop run the close callback that frees the object */
+    ASSERT_TRUE(cat_time_delay(10));
+}
+
 TEST(cat_process, null_handles_are_refused)
 {
     ASSERT_FALSE(cat_process_wait_ex(nullptr, 0));

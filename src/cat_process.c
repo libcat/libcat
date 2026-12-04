@@ -46,12 +46,6 @@ static void cat_process_exit_callback(uv_process_t* uprocess, int64_t exit_statu
     process->exit_status = exit_status;
     process->term_signal = term_signal;
 
-    /* notify all waiters */
-    cat_coroutine_t *waiter;
-    while ((waiter = cat_queue_front_data(&process->waiters, cat_coroutine_t, waiter.node))) {
-        cat_coroutine_schedule(waiter, PROCESS, "Process");
-    }
-
     if (process->orphaned) {
         /* the spawn removed the handle from the loop handle queue, so it can not
          * be closed; the child is reaped and the object freed here */
@@ -59,9 +53,17 @@ static void cat_process_exit_callback(uv_process_t* uprocess, int64_t exit_statu
         return;
     }
 
+    /* close before a waiter resumes: the schedule below switches to it at once,
+     * and it may close the handle itself */
     if (process->closing) {
         /* The caller released the object while the process still ran. */
         uv_close(&process->u.handle, cat_process_close_callback);
+    }
+
+    /* notify all waiters */
+    cat_coroutine_t *waiter;
+    while ((waiter = cat_queue_front_data(&process->waiters, cat_coroutine_t, waiter.node))) {
+        cat_coroutine_schedule(waiter, PROCESS, "Process");
     }
 }
 
@@ -249,12 +251,14 @@ CAT_API cat_bool_t cat_process_close(cat_process_t *process)
         return cat_false;
     }
 
+    /* the handle belongs to the loop from here on, so a second close must not
+     * close it again */
+    process->closing = cat_true;
     if (process->exited) {
         uv_close(&process->u.handle, cat_process_close_callback);
     } else {
         /* The exit callback reaps the child and releases the object, and the loop
          * does not wait for it. */
-        process->closing = cat_true;
         uv_unref(&process->u.handle);
     }
 
