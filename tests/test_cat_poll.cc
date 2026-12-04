@@ -18,6 +18,14 @@
 
 #include "test.h"
 
+#include <vector>
+
+#ifdef CAT_OS_WIN
+#include <crtdbg.h>
+#include <fcntl.h>
+#include <io.h>
+#endif
+
 #ifdef CAT_OS_UNIX_LIKE
 #include <sys/resource.h>
 #include <unistd.h>
@@ -1153,3 +1161,102 @@ TEST(cat_poll, udg_io_survives_repeated_interrupts)
 }
 
 #endif /* CAT_OS_WIN */
+
+#ifndef CAT_OS_WIN
+TEST(cat_poll, select_rejects_max_fd_above_fd_setsize)
+{
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    struct timeval tv = {0, 0};
+
+    /* the fd_set macros index by descriptor, so a larger count would read past
+     * the caller's sets */
+    ASSERT_EQ(cat_select((cat_os_socket_t) (FD_SETSIZE + 64), &rfds, nullptr, nullptr, &tv), -1);
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+}
+#else
+/* The Windows set is an array of handles that FD_ISSET scans, so the descriptor
+ * number itself is not the limit and a socket value is often far above 64. */
+TEST(cat_poll, select_accepts_a_socket_above_the_set_size)
+{
+    cat_socket_t listener;
+    ASSERT_EQ(cat_socket_create(&listener, CAT_SOCKET_TYPE_TCP4), &listener);
+    DEFER(cat_socket_close(&listener));
+    ASSERT_TRUE(cat_socket_bind_to(&listener, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&listener, TEST_SERVER_BACKLOG));
+
+    cat_os_socket_t fd = (cat_os_socket_t) cat_socket_get_fd(&listener);
+    if ((uint64_t) fd < (uint64_t) FD_SETSIZE) {
+        GTEST_SKIP() << "the socket handle is below the set size";
+    }
+
+    fd_set rfds;
+    FD_ZERO(&rfds);
+    FD_SET(fd, &rfds);
+    struct timeval tv = {0, 0};
+    /* a listener with no pending connection is not readable */
+    ASSERT_EQ(cat_select(fd + 1, &rfds, nullptr, nullptr, &tv), 0);
+}
+
+TEST(cat_poll, sys_select_bounds_non_socket_handles_without_counting_sockets)
+{
+    cat_socket_t listener;
+    ASSERT_EQ(cat_socket_create(&listener, CAT_SOCKET_TYPE_TCP4), &listener);
+    DEFER(cat_socket_close(&listener));
+    ASSERT_TRUE(cat_socket_bind_to(&listener, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&listener, TEST_SERVER_BACKLOG));
+
+    cat_os_socket_t sock_fd = (cat_os_socket_t) cat_socket_get_fd(&listener);
+    if (sock_fd >= (cat_os_socket_t) INT_MAX) {
+        GTEST_SKIP() << "socket handle exceeds cat_sys_select max_fd bound";
+    }
+
+    int base_pipe[2] = {-1, -1};
+    ASSERT_EQ(_pipe(base_pipe, 256, _O_BINARY), 0);
+    DEFER(_close(base_pipe[0]); _close(base_pipe[1]));
+
+    std::vector<int> dup_fds;
+    DEFER(for (int fd : dup_fds) { _close(fd); });
+    for (int idx = 0; idx < MAXIMUM_WAIT_OBJECTS; idx++) {
+        int dup_fd = _dup(base_pipe[0]);
+        ASSERT_GE(dup_fd, 0);
+        dup_fds.push_back(dup_fd);
+    }
+
+    fd_set rfds, wfds;
+    FD_ZERO(&rfds);
+    FD_ZERO(&wfds);
+    cat_os_socket_t max_fd = sock_fd;
+    for (int idx = 0; idx < MAXIMUM_WAIT_OBJECTS; idx++) {
+        cat_os_socket_t crt_fd = (cat_os_socket_t) dup_fds[idx];
+        FD_SET(crt_fd, &rfds);
+        if (crt_fd > max_fd) {
+            max_fd = crt_fd;
+        }
+    }
+    FD_SET(sock_fd, &wfds);
+    struct timeval tv = {0, 0};
+    ASSERT_GE(cat_sys_select(max_fd + 1, &rfds, &wfds, nullptr, &tv), 0);
+
+    int extra_fd = _dup(base_pipe[0]);
+    ASSERT_GE(extra_fd, 0);
+    dup_fds.push_back(extra_fd);
+    FD_ZERO(&rfds);
+    for (int idx = 0; idx < MAXIMUM_WAIT_OBJECTS; idx++) {
+        FD_SET((cat_os_socket_t) dup_fds[idx], &rfds);
+    }
+    FD_ZERO(&wfds);
+    FD_SET((cat_os_socket_t) extra_fd, &wfds);
+    if ((cat_os_socket_t) extra_fd > max_fd) {
+        max_fd = (cat_os_socket_t) extra_fd;
+    }
+#if defined(_DEBUG) && (defined(_MSC_VER) || defined(__MINGW64_VERSION_MAJOR))
+    _CRT_REPORT_HOOK before_hook = _CrtGetReportHook();
+#endif
+    ASSERT_EQ(cat_sys_select(max_fd + 1, &rfds, &wfds, nullptr, &tv), -1);
+    ASSERT_EQ(WSAGetLastError(), WSAEINVAL);
+#if defined(_DEBUG) && (defined(_MSC_VER) || defined(__MINGW64_VERSION_MAJOR))
+    ASSERT_EQ(_CrtGetReportHook(), before_hook);
+#endif
+}
+#endif
