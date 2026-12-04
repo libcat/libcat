@@ -4103,7 +4103,9 @@ static cat_bool_t cat_socket_write_to_impl(cat_socket_t *socket, const cat_socke
 static ssize_t cat_socket_try_write_to_impl(cat_socket_t *socket, const cat_socket_write_vector_t *vector, unsigned int vector_count, const char *name, size_t name_length, int port)
 {
     CAT_SOCKET_TRY_IO_CHECK(socket, socket_i, CAT_SOCKET_IO_FLAG_WRITE, return error == CAT_ELOCKED ? CAT_EAGAIN : error);
-    CAT_SOCKET_INTERNAL_SOLVE_WRITE_TO_ADDRESS(socket_i, name, name_length, port, address, address_length, return cat_false);
+    /* this returns a byte count, so a failure reports the error and not zero */
+    CAT_SOCKET_INTERNAL_SOLVE_WRITE_TO_ADDRESS(socket_i, name, name_length, port, address, address_length,
+        return cat_get_last_error_code());
 
     return cat_socket_internal_try_write(socket_i, vector, vector_count, address, address_length);
 }
