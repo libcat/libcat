@@ -1054,6 +1054,11 @@ static cat_always_inline cat_socket_t *cat_socket_create_from_socket_impl(cat_so
 {
     cat_socket_flag_t flags = CAT_SOCKET_FLAG_NONE;
 
+    /* a closed socket carries no internal, and there is nothing to share then */
+    if (unlikely(origin_socket == NULL || origin_socket->internal == NULL)) {
+        cat_update_last_error(CAT_EBADF, "Origin socket is not available");
+        return NULL;
+    }
     if (socket == NULL) {
         socket = (cat_socket_t *) cat_malloc(sizeof(*socket));
 #if CAT_ALLOC_HANDLE_ERRORS
@@ -1077,8 +1082,10 @@ CAT_API cat_socket_t *cat_socket_create_from_socket(cat_socket_t *socket, const 
 {
     socket = cat_socket_create_from_socket_impl(socket, origin_socket);
 
-    CAT_LOG_DEBUG(SOCKET, "socket_create_from_socket(" CAT_SOCKET_ID_FMT ", " CAT_SOCKET_ID_FMT ") = " CAT_SOCKET_ID_FMT,
-        socket->id, origin_socket->id, socket->id);
+    if (likely(socket != NULL)) {
+        CAT_LOG_DEBUG(SOCKET, "socket_create_from_socket(" CAT_SOCKET_ID_FMT ", " CAT_SOCKET_ID_FMT ") = " CAT_SOCKET_ID_FMT,
+            socket->id, origin_socket->id, socket->id);
+    }
 
     return socket;
 }
