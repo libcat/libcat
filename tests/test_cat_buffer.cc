@@ -797,3 +797,36 @@ TEST(cat_buffer, append_double_handles_a_value_wider_than_the_scratch_buffer)
     ASSERT_EQ(std::string(buffer.value, buffer.length),
         std::string(expected, (size_t) expected_length));
 }
+
+TEST(cat_buffer, write_from_itself_survives_a_growth)
+{
+    cat_buffer_t buffer;
+    ASSERT_TRUE(cat_buffer_create(&buffer, 1));
+    DEFER(cat_buffer_close(&buffer));
+
+    /* fill the capacity so the next write has to grow the buffer */
+    std::string data(buffer.size, 'A');
+    ASSERT_TRUE(cat_buffer_write(&buffer, 0, data.data(), data.size()));
+    ASSERT_EQ(buffer.length, data.size());
+
+    ASSERT_TRUE(cat_buffer_write(&buffer, buffer.length, buffer.value, buffer.length));
+    ASSERT_EQ(buffer.length, data.size() * 2);
+    ASSERT_EQ(std::string(buffer.value, buffer.length), data + data);
+}
+
+TEST(cat_buffer, write_from_an_interior_region_survives_a_growth)
+{
+    cat_buffer_t buffer;
+    ASSERT_TRUE(cat_buffer_create(&buffer, 8));
+    DEFER(cat_buffer_close(&buffer));
+
+    std::string data(buffer.size, 'a');
+    for (size_t i = 0; i < data.size(); i++) {
+        data[i] = (char) ('a' + i % 26);
+    }
+    ASSERT_TRUE(cat_buffer_write(&buffer, 0, data.data(), data.size()));
+
+    ASSERT_TRUE(cat_buffer_write(&buffer, buffer.length, buffer.value + 1, 3));
+    ASSERT_EQ(buffer.length, data.size() + 3);
+    ASSERT_EQ(std::string(buffer.value, buffer.length), data + data.substr(1, 3));
+}
