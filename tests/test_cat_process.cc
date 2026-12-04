@@ -697,3 +697,25 @@ TEST(cat_process, spawn_failure_after_exec_keeps_the_running_handle)
         ASSERT_TRUE(cat_time_delay(1));
     }
 }
+
+TEST(cat_process, run_rejects_a_negative_stdio_count)
+{
+    const char *args[] = { "/bin/true", NULL };
+    cat_process_options_t options = { nullptr };
+    options.file = args[0];
+    options.args = args;
+    options.stdio = NULL;
+    options.stdio_count = -1;
+
+    ASSERT_EQ(cat_process_run(&options), nullptr);
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+}
+
+TEST(cat_process, null_handles_are_refused)
+{
+    ASSERT_FALSE(cat_process_wait_ex(nullptr, 0));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+
+    ASSERT_FALSE(cat_process_kill(nullptr, CAT_SIGTERM));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+}

@@ -120,6 +120,11 @@ CAT_API cat_process_t *cat_process_run(const cat_process_options_t *options)
     /* set callback */
     uoptions.exit_cb = cat_process_exit_callback;
 
+    if (unlikely(uoptions.stdio_count < 0)) {
+        cat_update_last_error(CAT_EINVAL, "Process stdio count is invalid");
+        return NULL;
+    }
+
     /* check stdio */
     if (uoptions.stdio_count > 0) {
         ustdio = (uv_stdio_container_t *) cat_malloc(sizeof(*ustdio) * uoptions.stdio_count);
@@ -129,12 +134,12 @@ CAT_API cat_process_t *cat_process_run(const cat_process_options_t *options)
             goto _out;
         }
 #endif
-    }
-    memcpy(ustdio, uoptions.stdio, sizeof(*ustdio) * uoptions.stdio_count);
-    for (n = 0; n < uoptions.stdio_count; n++) {
-        error = cat_process_check_stdio(&ustdio[n]);
-        if (unlikely(error != 0)) {
-            goto _out;
+        memcpy(ustdio, uoptions.stdio, sizeof(*ustdio) * uoptions.stdio_count);
+        for (n = 0; n < uoptions.stdio_count; n++) {
+            error = cat_process_check_stdio(&ustdio[n]);
+            if (unlikely(error != 0)) {
+                goto _out;
+            }
         }
     }
     uoptions.stdio = ustdio;
@@ -198,7 +203,12 @@ CAT_API cat_bool_t cat_process_wait(cat_process_t *process)
 
 CAT_API cat_bool_t cat_process_wait_ex(cat_process_t *process, cat_timeout_t timeout)
 {
-    if (unlikely(process != NULL && process->closing)) {
+    if (unlikely(process == NULL)) {
+        cat_update_last_error(CAT_EINVAL, "Process is null");
+        return cat_false;
+    }
+
+    if (unlikely(process->closing)) {
         cat_update_last_error(CAT_EINVAL, "Process is closing");
         return cat_false;
     }
@@ -296,7 +306,12 @@ CAT_API int cat_process_get_term_signal(const cat_process_t *process)
 
 CAT_API cat_bool_t cat_process_kill(cat_process_t *process, int signum)
 {
-    if (unlikely(process != NULL && process->closing)) {
+    if (unlikely(process == NULL)) {
+        cat_update_last_error(CAT_EINVAL, "Process is null");
+        return cat_false;
+    }
+
+    if (unlikely(process->closing)) {
         cat_update_last_error(CAT_EINVAL, "Process is closing");
         return cat_false;
     }
