@@ -1366,6 +1366,71 @@ TEST(cat_ssl, encrypts_a_vector_larger_than_int_max)
     DEFER(cat_free(encrypted));
     ASSERT_GT(encrypted_length, size);
 }
+/* A record boundary can land exactly on the page aligned buffer size, and the
+ * read after the fill then finds an empty BIO. Which plaintext length lands on
+ * the boundary depends on the negotiated cipher, so this walks every length
+ * that could. */
+TEST(cat_ssl, encrypt_survives_the_buffer_filling_exactly)
+{
+    const auto paths = publicCAPair->exportPEMs();
+    const size_t capacity = CAT_MEMORY_ALIGNED_SIZE_EX(CAT_SSL_BUFFER_SIZE, cat_getpagesize());
+    ASSERT_GT(capacity, 128);
+
+    cat_socket_t server, client, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(cat_socket_close(&client));
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_sock_port(&server)));
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(cat_socket_close(&connection));
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    cat_socket_crypto_options_t server_options, client_options;
+    cat_socket_crypto_options_init(&server_options, cat_false);
+    server_options.certificate = paths.cert;
+    server_options.certificate_key = paths.key;
+    cat_socket_crypto_options_init(&client_options, cat_true);
+    client_options.verify_peer = cat_false;
+    client_options.verify_peer_name = cat_false;
+
+    wait_group wg;
+    cat_bool_t server_ready = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        server_ready = cat_socket_enable_crypto(&connection, &server_options);
+    });
+    DEFER(if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); }
+        if (cat_socket_is_available(&client)) { cat_socket_close(&client); } wg(TEST_IO_TIMEOUT));
+
+    cat_bool_t client_ready = cat_socket_enable_crypto(&client, &client_options);
+    ASSERT_EQ(wg(TEST_IO_TIMEOUT), cat_true);
+    ASSERT_TRUE(client_ready && server_ready);
+
+    cat_ssl_t *ssl = client.internal->ssl;
+    ASSERT_NE(ssl, nullptr);
+    ASSERT_TRUE(cat_ssl_is_established(ssl));
+
+    std::string input(capacity, 'x');
+    for (size_t length = capacity - 128; length <= capacity; length++) {
+        SCOPED_TRACE(length);
+        cat_io_vector_t vector = {};
+        vector.base = (char *) input.data();
+        vector.length = (cat_socket_vector_length_t) length;
+
+        char *encrypted = nullptr;
+        size_t encrypted_length = 0;
+        ASSERT_TRUE(cat_ssl_encrypt(ssl, &vector, 1, &encrypted, &encrypted_length))
+            << cat_get_last_error_message();
+        DEFER(cat_free(encrypted));
+        ASSERT_GT(encrypted_length, length);
+    }
+}
+
 #endif
 
 #endif

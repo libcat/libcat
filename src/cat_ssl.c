@@ -1662,13 +1662,15 @@ CAT_API cat_bool_t cat_ssl_encrypt(
                                 continue;
                             }
                             break;
-                        } else {
-                            // CAT_RET_ERROR when real error
-                            // CAT_RET_NONE when buffer is empty this should not happen
-                            CAT_ASSERT(n == CAT_RET_ERROR);
-                            cat_update_last_error_with_previous("BIO_read() error");
-                            goto error_free;
                         }
+                        if (n == CAT_RET_NONE) {
+                            /* the last record ended exactly at the buffer end, so
+                             * there is nothing left to read */
+                            break;
+                        }
+                        CAT_ASSERT(n == CAT_RET_ERROR);
+                        cat_update_last_error_with_previous("BIO_read() error");
+                        goto error_free;
                     }
                     break;
                 case SSL_ERROR_WANT_READ:
