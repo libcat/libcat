@@ -40,6 +40,14 @@ CAT_API CURLcode cat_curl_easy_perform(CURL *ch);
 CAT_API CURLcode cat_curl_easy_perform_ex(CURL *ch, CURLM *multi);
 
 CAT_API CURLM *cat_curl_multi_init(void);
+/*
+ * multi must come from cat_curl_multi_init() and must not be null.
+ *
+ * The handle is released here, so a second call with the same pointer is a use
+ * after free inside libcurl and can not be detected by this library. The caller
+ * ensures one cleanup per handle, and only while no other coroutine uses it:
+ * the multi context tree is not synchronized.
+ */
 CAT_API CURLMcode cat_curl_multi_cleanup(CURLM *multi);
 CAT_API CURLMcode cat_curl_multi_perform(CURLM *multi, int *running_handles);
 CAT_API CURLMcode cat_curl_multi_wait(CURLM *multi, struct curl_waitfd *extra_fds, unsigned int extra_nfds, int timeout_ms, int *numfds);
