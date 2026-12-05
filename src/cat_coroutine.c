@@ -1283,6 +1283,11 @@ CAT_API void cat_coroutine_notify_all(void)
      * otherwise it will always be resumed */
     while (count--) {
         cat_coroutine_t *coroutine = cat_queue_front_data(waiters, cat_coroutine_t, waiter.node);
+        /* a resumed waiter can take another waiter with it, so the recorded count
+         * can outlast the queue */
+        if (unlikely(coroutine == NULL)) {
+            break;
+        }
         cat_coroutine_schedule(coroutine, COROUTINE, "Notify all");
     }
 }

@@ -696,3 +696,34 @@ TEST(cat_coroutine, run_places_the_coroutine_in_the_caller_storage)
      * be freed here */
     ASSERT_EQ(coroutine, &storage);
 }
+
+namespace {
+
+cat_coroutine_t *notify_all_sibling = nullptr;
+
+} // namespace
+
+TEST(cat_coroutine, notify_all_stops_when_a_woken_waiter_takes_another_one)
+{
+    notify_all_sibling = nullptr;
+
+    /* a woken waiter resumes another waiter, so the queue drains faster than the
+     * recorded count */
+    cat_coroutine_run(nullptr, [](cat_data_t *) -> cat_data_t * {
+        if (cat_coroutine_wait_all() && notify_all_sibling != nullptr &&
+            cat_coroutine_is_available(notify_all_sibling)) {
+            (void) cat_coroutine_resume(notify_all_sibling, nullptr, nullptr);
+        }
+        return nullptr;
+    }, nullptr);
+
+    notify_all_sibling = cat_coroutine_run(nullptr, [](cat_data_t *) -> cat_data_t * {
+        (void) cat_coroutine_wait_all();
+        return nullptr;
+    }, nullptr);
+
+    ASSERT_TRUE(cat_coroutine_wait_all());
+
+    /* yield again so the scheduler resumes its walk over the drained queue */
+    (void) cat_time_msleep(5);
+}
