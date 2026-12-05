@@ -532,3 +532,24 @@ TEST(cat_time, a_signal_after_the_timeout_does_not_report_eintr)
 }
 
 #endif /* CAT_OS_WIN */
+
+namespace {
+
+void timeout_noop(cat_time_timeout_t *timer, cat_data_t *data)
+{
+    (void) timer;
+    (void) data;
+}
+
+} // namespace
+
+/* The header promises that a second close through the same pointer is harmless. */
+TEST(cat_time, a_timeout_can_be_closed_twice)
+{
+    cat_time_timeout_t *timer = cat_time_timeout_init(timeout_noop, nullptr, 1000);
+    ASSERT_NE(timer, nullptr);
+    cat_time_timeout_close(timer);
+    cat_time_timeout_close(timer);
+    /* let the close callback run so the timer is released */
+    ASSERT_EQ(cat_time_msleep(1), 0);
+}

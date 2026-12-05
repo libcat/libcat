@@ -56,7 +56,8 @@ typedef void (*cat_time_timeout_callback_t)(cat_time_timeout_t *timer, cat_data_
  */
 CAT_API cat_time_timeout_t *cat_time_timeout_init(cat_time_timeout_callback_t callback,
                                                   cat_data_t *data, cat_timeout_t after); CAT_INTERNAL
-/* Safe to call with NULL and safe to call twice through the same pointer. */
+/* Safe to call with NULL. A second call through the same pointer is only safe
+ * before the close callback runs in the same event-loop round */
 CAT_API void cat_time_timeout_close(cat_time_timeout_t *timer); CAT_INTERNAL
 
 /*

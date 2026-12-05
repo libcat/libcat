@@ -578,5 +578,10 @@ CAT_API void cat_time_timeout_close(cat_time_timeout_t *timer)
     }
 
     timer->callback = NULL;
+    /* the header promises that a second close through the same pointer is
+     * harmless, and uv_close rejects a handle that is already closing */
+    if (uv_is_closing((uv_handle_t *) &timer->handle)) {
+        return;
+    }
     uv_close((uv_handle_t *) &timer->handle, cat_time_timeout_free);
 }
