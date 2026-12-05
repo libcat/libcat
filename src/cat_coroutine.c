@@ -884,6 +884,8 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
     /* close the coroutine if it is finished */
     if (unlikely(coroutine->state == CAT_COROUTINE_STATE_DEAD)) {
         cat_coroutine_free(coroutine);
+        /* the resumer is gone, so the field must not keep pointing at it */
+        current_coroutine->from = NULL;
     }
 
     if (retval != NULL) {
@@ -1164,7 +1166,9 @@ static cat_data_t *cat_coroutine_scheduler_function(cat_data_t *data)
 
     cat_coroutine_yield(NULL, NULL);
 
-    while (!(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING)) {
+    /* a finished resumer is cleared, and it can not have been scheduling */
+    while (coroutine->from == NULL ||
+           !(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING)) {
 
         scheduler.schedule();
 
@@ -1258,7 +1262,9 @@ CAT_API cat_bool_t cat_coroutine_wait_all_ex(cat_timeout_t timeout)
 
     /* usually, it will be unlocked by event scheduler */
     ret = cat_time_wait(timeout);
-    done = !!(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING);
+    /* a finished resumer is cleared, and it can not have been scheduling */
+    done = coroutine->from != NULL &&
+        !!(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING);
 
     CAT_COROUTINE_G(waiter_count)--;
     cat_queue_remove(&coroutine->waiter.node);

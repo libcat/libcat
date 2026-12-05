@@ -1964,7 +1964,6 @@ TEST(cat_thread_sync, cond_wait_survives_a_signal_that_arrives_before_the_suspen
             c->signaled = cat_true;
             cat_cond_signal(c->cond);
             cat_mutex_unlock(c->mutex);
-            cat_time_msleep(1);
         }
         return nullptr;
     }, &ctx);
