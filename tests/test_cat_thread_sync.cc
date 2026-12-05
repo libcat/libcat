@@ -1933,6 +1933,16 @@ TEST(cat_thread_sync, a_release_beyond_the_count_limit_is_refused)
     sem_case_close(&s);
 }
 
+/* uv_sem_init() rejects a value above its own limit on every backend, so the
+ * counter can not start above what a release is allowed to add. */
+TEST(cat_thread_sync, a_value_above_the_limit_is_refused_at_init)
+{
+    cat_sem_t s = {};
+
+    ASSERT_FALSE(cat_sem_init(&s, (unsigned int) INT_MAX + 1));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+}
+
 namespace {
 
 struct cond_wake_ctx_s {
