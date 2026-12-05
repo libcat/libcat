@@ -511,6 +511,11 @@ CAT_API void cat_ssl_context_set_verify_depth(cat_ssl_context_t *context, int de
     SSL_CTX_set_verify_depth(context->ctx, depth);
 }
 
+/* The peer name and the fingerprints come from the caller's options, so they are
+ * checked even when chain validation is off. Returns 0 and sets the store error
+ * on a mismatch. */
+static int cat_ssl_check_peer_identity(cat_ssl_t *ssl, X509 *cert, X509_STORE_CTX *ctx);
+
 #ifdef CAT_OS_WIN
 static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void *data) /* {{{ */
 {
@@ -608,7 +613,9 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
         CERT_CHAIN_POLICY_STATUS chain_policy_status = {sizeof(CERT_CHAIN_POLICY_STATUS)};
         BOOL verify_result;
 
-        ssl_policy_params.dwAuthType = (ssl->flags & CAT_SSL_FLAG_ACCEPT_STATE) ? AUTHTYPE_SERVER : AUTHTYPE_CLIENT;
+        /* an accepting socket talks to a client, so the peer role is the other
+         * side of the local one */
+        ssl_policy_params.dwAuthType = (ssl->flags & CAT_SSL_FLAG_ACCEPT_STATE) ? AUTHTYPE_CLIENT : AUTHTYPE_SERVER;
         /* we validate the name ourselves using the peer_name
            ctx option, so no need to use a server name here */
         ssl_policy_params.pwszServerName = NULL;
@@ -633,10 +640,15 @@ static int cat_ssl_win_cert_verify_callback(X509_STORE_CTX *x509_store_ctx, void
                 CAT_LOG_DEBUG(SSL, "SSL connection use self-signed cert but we allowed");
                 X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_DEPTH_ZERO_SELF_SIGNED_CERT);
             } else {
-                X509_STORE_CTX_set_error(x509_store_ctx, SSL_R_CERTIFICATE_VERIFY_FAILED);
+                X509_STORE_CTX_set_error(x509_store_ctx, X509_V_ERR_CERT_UNTRUSTED);
                 return cat_false;
             }
         }
+    }
+
+    /* the chain is trusted here, the caller's name and fingerprints are not */
+    if (!cat_ssl_check_peer_identity(ssl, cert, x509_store_ctx)) {
+        return cat_false;
     }
 
     return cat_true;
@@ -651,6 +663,49 @@ CAT_API void cat_ssl_context_configure_cert_verify_callback(cat_ssl_context_t *c
 
 static inline cat_bool_t _cat_ssl_check_host(X509 *cert, const char *name, size_t name_length,
     cat_ssl_check_host_flags_t flags);
+
+static int cat_ssl_check_peer_identity(cat_ssl_t *ssl, X509 *cert, X509_STORE_CTX *ctx)
+{
+    /* check peer name */
+    if (ssl->expected_peer_name != NULL &&
+        !_cat_ssl_check_host(cert, ssl->expected_peer_name, strlen(ssl->expected_peer_name),
+            ssl->peer_name_check_flags)
+    ) {
+        CAT_LOG_DEBUG(SSL, "SSL cert name mismatch, abort");
+        X509_STORE_CTX_set_error(ctx, X509_V_ERR_HOSTNAME_MISMATCH);
+        return 0;
+    }
+
+    /* check peer fingerprints */
+    if (ssl->peer_fingerprints != NULL) {
+        unsigned int fingerprint_length;
+        unsigned char fingerprint[EVP_MAX_MD_SIZE];
+        const EVP_MD *md;
+
+        for (int i = 0; ssl->peer_fingerprints[i].algorithm != NULL; i++) {
+            md = EVP_get_digestbyname(ssl->peer_fingerprints[i].algorithm);
+            if (md == NULL) {
+                /* this should never happen */
+                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+                return 0;
+            }
+            fingerprint_length = sizeof(fingerprint);
+            if (!X509_digest(cert, md, fingerprint, &fingerprint_length)) {
+                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+                return 0;
+            }
+            if (
+                CRYPTO_memcmp(fingerprint, ssl->peer_fingerprints[i].fingerprint, fingerprint_length) != 0
+            ) {
+                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+                return 0;
+            }
+        }
+    }
+
+    return 1;
+}
+
 static int cat_ssl_verify_callback(int preverify_ok, X509_STORE_CTX *ctx) /* {{{ */
 {
     /* conjure the stream & context to use */
@@ -706,45 +761,9 @@ static int cat_ssl_verify_callback(int preverify_ok, X509_STORE_CTX *ctx) /* {{{
         goto _out;
     }
 
-    /* check peer name */
-    if (ssl->expected_peer_name != NULL &&
-        !_cat_ssl_check_host(cert, ssl->expected_peer_name, strlen(ssl->expected_peer_name),
-            ssl->peer_name_check_flags)
-    ) {
-        CAT_LOG_DEBUG(SSL, "SSL cert name mismatch, abort");
-        X509_STORE_CTX_set_error(ctx, X509_V_ERR_HOSTNAME_MISMATCH);
+    if (!cat_ssl_check_peer_identity(ssl, cert, ctx)) {
         ret = 0;
         goto _out;
-    }
-
-    /* check peer fingerprints */
-    if (ssl->peer_fingerprints != NULL) {
-        unsigned int fingerprint_length;
-        unsigned char fingerprint[EVP_MAX_MD_SIZE];
-        const EVP_MD *md;
-
-        for (int i = 0; ssl->peer_fingerprints[i].algorithm != NULL; i++) {
-            md = EVP_get_digestbyname(ssl->peer_fingerprints[i].algorithm);
-            if (md == NULL) {
-                /* this should never happen */
-                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
-                ret = 0;
-                goto _out;
-            }
-            fingerprint_length = sizeof(fingerprint);
-            if (!X509_digest(cert, md, fingerprint, &fingerprint_length)) {
-                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
-                ret = 0;
-                goto _out;
-            }
-            if (
-                CRYPTO_memcmp(fingerprint, ssl->peer_fingerprints[i].fingerprint, fingerprint_length) != 0
-            ) {
-                X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
-                ret = 0;
-                goto _out;
-            }
-        }
     }
 
 _out:

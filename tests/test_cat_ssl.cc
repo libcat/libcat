@@ -1431,6 +1431,69 @@ TEST(cat_ssl, encrypt_survives_the_buffer_filling_exactly)
     }
 }
 
+/* A self-signed peer is allowed by option, but that must not skip the peer name
+ * check. The Windows chain policy path used to skip the whole identity check. */
+TEST(cat_ssl, a_self_signed_peer_still_has_its_name_checked)
+{
+    X509KeyCertPairConfig config = {
+        {"keyType", "RSA2048"},
+        {"C", "CN"},
+        {"O", "Test"},
+        {"CN", "localhost"},
+        {"notBeforeOffsetSeconds", 0},
+        {"notAfterOffsetSeconds", 30 * 86400 /* 30 days */},
+        {"keyUsage", "critical,digitalSignature,keyEncipherment"},
+        {"extKeyUsage", "critical,serverAuth"},
+        {"basicConstraints", "critical,CA:FALSE"},
+        {"subjectAltName", "DNS:localhost,IP:127.0.0.1"},
+    };
+    auto pair = X509KeyCertPair::create(config);
+    ASSERT_NE(pair, nullptr);
+    auto paths = pair->exportPEMs();
+
+    auto perform = [&paths](const char *peer_name) -> cat_bool_t {
+        cat_socket_t server, client, connection;
+        if (cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4) != &server ||
+            !cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0) ||
+            !cat_socket_listen(&server, TEST_SERVER_BACKLOG) ||
+            cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4) != &client ||
+            !cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+                cat_socket_get_sock_port(&server)) ||
+            cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP) != &connection ||
+            !cat_socket_accept(&server, &connection)) {
+            return cat_false;
+        }
+        DEFER(cat_socket_close(&server));
+        DEFER(cat_socket_close(&client));
+        DEFER(cat_socket_close(&connection));
+
+        cat_socket_crypto_options_t server_options, client_options;
+        cat_socket_crypto_options_init(&server_options, cat_false);
+        server_options.certificate = paths.cert;
+        server_options.certificate_key = paths.key;
+        cat_socket_crypto_options_init(&client_options, cat_true);
+        /* no ca_file and no ca_path keeps the client on the default trust path,
+         * which the Windows build implements with its own chain policy */
+        client_options.allow_self_signed = cat_true;
+        client_options.peer_name = peer_name;
+
+        wait_group wg;
+        cat_bool_t server_ready = cat_false;
+        co([&] {
+            wg++;
+            DEFER(wg--);
+            server_ready = cat_socket_enable_crypto(&connection, &server_options);
+        });
+        DEFER(wg(TEST_IO_TIMEOUT));
+
+        cat_bool_t client_ready = cat_socket_enable_crypto(&client, &client_options);
+        return wg(TEST_IO_TIMEOUT) == cat_true && client_ready && server_ready;
+    };
+
+    ASSERT_TRUE(perform("localhost")) << "a matching name must be accepted";
+    ASSERT_FALSE(perform("wrong.invalid")) << "a mismatched name must be refused";
+}
+
 #endif
 
 #endif
