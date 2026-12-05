@@ -1719,3 +1719,32 @@ TEST(cat_fs, canceled_pwrite_keeps_the_submitted_snapshot)
     }
     ASSERT_EQ(changed, 0) << "the worker kept reading the reused caller buffer";
 }
+
+/* A competing lock makes the non blocking call fail. The Windows path used to
+ * notify an async that the non blocking call never creates. */
+TEST(cat_fs, a_failed_nonblocking_flock_reports_again)
+{
+    SKIP_IF_(no_tmp(), "Temp dir not writable");
+
+    std::string fnstr = path_join(TEST_TMP_PATH, "cat_tests_flock_competing");
+    const char *fn = fnstr.c_str();
+    DEFER(cat_fs_unlink(fn));
+    cat_fs_unlink(fn);
+
+    int holder = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR | CAT_FS_OPEN_FLAG_CREAT, 0666);
+    ASSERT_GE(holder, 0);
+    DEFER(cat_fs_close(holder));
+    int waiter = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR, 0666);
+    ASSERT_GE(waiter, 0);
+    DEFER(cat_fs_close(waiter));
+
+    ASSERT_EQ(cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_EXCLUSIVE), 0);
+    DEFER(cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_UNLOCK));
+
+    ASSERT_EQ(cat_fs_flock(waiter, CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), -1);
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EAGAIN);
+
+    /* the lock is still free to take once the holder releases it */
+    ASSERT_EQ(cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_UNLOCK), 0);
+    ASSERT_EQ(cat_fs_flock(waiter, CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), 0);
+}
