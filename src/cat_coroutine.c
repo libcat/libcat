@@ -1343,7 +1343,7 @@ CAT_API cat_coroutine_t *cat_coroutine_run(cat_coroutine_t *coroutine, cat_corou
 {
     cat_bool_t ret;
 
-    coroutine = cat_coroutine_create(NULL, function);
+    coroutine = cat_coroutine_create(coroutine, function);
 
     if (unlikely(coroutine == NULL)) {
         return NULL;

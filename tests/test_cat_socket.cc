@@ -1831,8 +1831,9 @@ TEST(cat_socket, send_yield)
     ASSERT_NE(write_buffer, nullptr);
     DEFER(cat_free(write_buffer));
     cat_snrand(write_buffer, buffer_size);
+    /* the coroutine parks inside send, so it must outlive the loop body */
+    cat_coroutine_t write_coroutine;
     do {
-        cat_coroutine_t write_coroutine;
         struct write_context_s {
             cat_socket_t *socket;
             const char *buffer;

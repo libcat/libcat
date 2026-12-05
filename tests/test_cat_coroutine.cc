@@ -683,3 +683,16 @@ TEST(cat_coroutine, get_role_name)
     ASSERT_STREQ(cat_coroutine_get_current_role_name(), "main");
     CAT_COROUTINE_G(current) = current_coroutine;
 }
+
+TEST(cat_coroutine, run_places_the_coroutine_in_the_caller_storage)
+{
+    cat_coroutine_t storage = {};
+
+    cat_coroutine_t *coroutine = cat_coroutine_run(&storage, [](cat_data_t *) -> cat_data_t * {
+        return nullptr;
+    }, nullptr);
+
+    /* a finished coroutine is released by the scheduler, so the storage must not
+     * be freed here */
+    ASSERT_EQ(coroutine, &storage);
+}
