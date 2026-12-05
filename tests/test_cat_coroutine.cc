@@ -743,3 +743,75 @@ TEST(cat_coroutine, wait_all_with_a_timeout_returns_when_the_others_finish)
     ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
     ASSERT_TRUE(finished) << "the timeout ended the wait before the coroutine did";
 }
+
+#if defined(CAT_THREAD_SAFE)
+#include "cat_thread.h"
+
+namespace {
+
+struct wake_pair_s {
+    cat_coroutine_t *first;
+    cat_coroutine_t *second;
+};
+
+} // namespace
+
+/* Both coroutines sit in one wakeup batch. The first one resumes the second, so
+ * the second finishes and is released while its node is still queued. */
+TEST(cat_coroutine, a_wakeup_batch_survives_a_member_that_is_released)
+{
+    cat_coroutine_t *second = cat_coroutine_run(nullptr, [](cat_data_t *) -> cat_data_t * {
+        cat_coroutine_yield(nullptr, nullptr);
+        return nullptr;
+    }, nullptr);
+    ASSERT_NE(second, nullptr);
+
+    cat_coroutine_t *first = cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        auto *target = static_cast<cat_coroutine_t *>(data);
+        cat_coroutine_yield(nullptr, nullptr);
+        if (cat_coroutine_is_available(target)) {
+            cat_coroutine_resume(target, nullptr, nullptr);
+        }
+        return nullptr;
+    }, second);
+    ASSERT_NE(first, nullptr);
+
+    struct wake_pair_s pair = {first, second};
+    uv_thread_t waker;
+    ASSERT_EQ(uv_thread_create(&waker, [](void *data) {
+        auto *p = static_cast<wake_pair_s *>(data);
+        cat_coroutine_wake(p->first);
+        cat_coroutine_wake(p->second);
+    }, &pair), 0);
+    ASSERT_EQ(uv_thread_join(&waker), 0);
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+}
+#endif
+
+#if defined(CAT_THREAD_SAFE)
+/* A coroutine that is woken several times before the loop drains the queue is
+ * queued once, because a second node in the list would corrupt it. */
+TEST(cat_coroutine, a_repeated_wake_is_queued_once)
+{
+    cat_bool_t woke = cat_false;
+    cat_coroutine_t *coroutine = cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        cat_coroutine_yield(nullptr, nullptr);
+        *static_cast<cat_bool_t *>(data) = cat_true;
+        return nullptr;
+    }, &woke);
+    ASSERT_NE(coroutine, nullptr);
+
+    uv_thread_t waker;
+    ASSERT_EQ(uv_thread_create(&waker, [](void *data) {
+        cat_coroutine_t *target = static_cast<cat_coroutine_t *>(data);
+        cat_coroutine_wake(target);
+        cat_coroutine_wake(target);
+        cat_coroutine_wake(target);
+    }, coroutine), 0);
+    ASSERT_EQ(uv_thread_join(&waker), 0);
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(woke);
+}
+#endif

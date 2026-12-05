@@ -23,6 +23,7 @@ extern "C" {
 #endif
 
 #include "cat.h"
+#include "cat_atomic.h"
 #include "cat_queue.h"
 
 #define CAT_COROUTINE_MIN_STACK_SIZE            (256UL * 1024UL)
@@ -120,6 +121,12 @@ typedef cat_data_t *(*cat_coroutine_function_t)(cat_data_t *data);
 
 typedef struct cat_coroutine_s cat_coroutine_t;
 
+/* The state of the wakeup node, guarded by the wakeup lock of the owning thread. */
+typedef enum cat_coroutine_wakeup_state_e {
+    CAT_COROUTINE_WAKEUP_STATE_IDLE = 0,
+    CAT_COROUTINE_WAKEUP_STATE_QUEUED = 1,
+} cat_coroutine_wakeup_state_t;
+
 struct cat_coroutine_s
 {
     union {
@@ -141,6 +148,12 @@ struct cat_coroutine_s
     void *wakeup_target;
     /* the queue of that thread, in its globals */
     cat_queue_t *wakeup_queue;
+    /*
+     * Whether the node above sits in that queue. A waker on another thread sets
+     * it under the wakeup lock, and the owner clears it when it takes the node,
+     * so one wake is queued once and a release can unlink it.
+     */
+    cat_atomic_int32_t wakeup_state;
 
 
     cat_msec_t start_time;
