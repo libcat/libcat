@@ -534,11 +534,15 @@ CAT_API cat_pid_t cat_os_waitpid_ex(cat_pid_t pid, int *status, int options, cat
         }
 
         /* Park once before the callback can wake this coroutine, so a wake never
-         * lands on a running coroutine. The callback is the only waker. */
+         * lands on a running coroutine. The callback is the only waker, and it
+         * comes from a wait thread, so the loop needs the wakeup handle held
+         * open while this coroutine is parked */
+        cat_coroutine_park_begin();
         cat_bool_t ret = cat_time_wait(CAT_TIMEOUT_FOREVER);
         while (ret && !task.done) {
             ret = cat_time_wait(CAT_TIMEOUT_FOREVER);
         }
+        cat_coroutine_park_end();
         (void) UnregisterWaitEx(wait_handle, INVALID_HANDLE_VALUE);
 
         if (unlikely(!ret)) {

@@ -218,7 +218,6 @@ static cat_timeout_t cat_thread_wait_remaining(cat_timeout_t deadline)
 static cat_bool_t cat_thread_wait_suspend(struct cat_thread_wait_park_s *park, cat_timeout_t timeout)
 {
     cat_bool_t woken;
-    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
 
     /* a waker can take the waiter before this call, and yielding afterwards
      * would wait for a wakeup that already happened */
@@ -231,18 +230,14 @@ static cat_bool_t cat_thread_wait_suspend(struct cat_thread_wait_park_s *park, c
 
     /*
      * A parked coroutine may be woken from another thread, and a loop with no
-     * other work would not poll for that wakeup. Holding this handle keeps the
-     * loop of this thread polling until the coroutine runs again.
+     * other work would not poll for that wakeup. Holding the wakeup handle
+     * keeps the loop of this thread polling until the coroutine runs again.
      */
-    if (handle != NULL && CAT_COROUTINE_G(parked)++ == 0) {
-        uv_ref((uv_handle_t *) handle);
-    }
+    cat_coroutine_park_begin();
 
     (void) cat_coroutine_yield(NULL, NULL);
 
-    if (handle != NULL && --CAT_COROUTINE_G(parked) == 0) {
-        uv_unref((uv_handle_t *) handle);
-    }
+    cat_coroutine_park_end();
 
     cat_time_timeout_close(park->timer);
 

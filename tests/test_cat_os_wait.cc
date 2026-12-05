@@ -988,6 +988,24 @@ TEST(cat_os_wait, windows_wait_for_any_child_is_refused)
     ASSERT_EQ(cat_get_last_error_code(), CAT_ENOTSUP);
 }
 
+/* The wait thread wakes the coroutine from outside the loop, so the park has to
+ * hold the wakeup handle open or the loop reports a deadlock first. */
+TEST(cat_os_wait, windows_waitpid_parks_until_the_child_exits)
+{
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    wchar_t command[] = L"cmd.exe /c exit 0";
+    ASSERT_TRUE(CreateProcessW(nullptr, command, nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi));
+    CloseHandle(pi.hThread);
+    DEFER(CloseHandle(pi.hProcess));
+
+    int status = -1;
+    cat_pid_t ret = cat_os_waitpid_ex((cat_pid_t) pi.dwProcessId, &status, 0, TEST_IO_TIMEOUT);
+    ASSERT_EQ(ret, (cat_pid_t) pi.dwProcessId);
+    ASSERT_EQ(status, 0);
+}
+
 /* A pid that belongs to no process is reported, not guessed. */
 TEST(cat_os_wait, windows_waitpid_rejects_a_missing_process)
 {

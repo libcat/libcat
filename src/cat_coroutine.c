@@ -224,6 +224,26 @@ CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine)
     (void) uv_async_send(handle);
 }
 
+CAT_API void cat_coroutine_park_begin(void)
+{
+    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+
+    /* a coroutine parked without a handle of its own would let the loop return,
+     * so it holds the wakeup handle open until it runs again */
+    if (handle != NULL && CAT_COROUTINE_G(parked)++ == 0) {
+        uv_ref((uv_handle_t *) handle);
+    }
+}
+
+CAT_API void cat_coroutine_park_end(void)
+{
+    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+
+    if (handle != NULL && --CAT_COROUTINE_G(parked) == 0) {
+        uv_unref((uv_handle_t *) handle);
+    }
+}
+
 CAT_API void cat_coroutine_run_wakeups(void)
 {
     cat_queue_t drained;

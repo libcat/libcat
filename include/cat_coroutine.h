@@ -362,6 +362,10 @@ CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine); CAT_INTERNAL
 /* Run the requests that other threads left for this thread. The event loop
  * calls this. */
 CAT_API void cat_coroutine_run_wakeups(void); CAT_INTERNAL
+/* A coroutine that parks without a handle of its own holds the wakeup handle
+ * open between these calls, so the loop can not report a deadlock. */
+CAT_API void cat_coroutine_park_begin(void); CAT_INTERNAL
+CAT_API void cat_coroutine_park_end(void); CAT_INTERNAL
 CAT_API void cat_coroutine_notify_all(void); CAT_INTERNAL
 
 /* special */
