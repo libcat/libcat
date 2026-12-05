@@ -1260,8 +1260,9 @@ CAT_API cat_bool_t cat_coroutine_wait_all_ex(cat_timeout_t timeout)
     cat_queue_push_back(&CAT_COROUTINE_G(waiters), &coroutine->waiter.node);
     CAT_COROUTINE_G(waiter_count)++;
 
-    /* usually, it will be unlocked by event scheduler */
-    ret = cat_time_wait(timeout);
+    /* usually, it will be unlocked by event scheduler. The timer must not keep
+     * the loop alive, or the scheduler never reaches the point that unlocks it */
+    ret = cat_time_wait_ex(timeout, CAT_TIME_FLAG_UNREFED);
     /* a finished resumer is cleared, and it can not have been scheduling */
     done = coroutine->from != NULL &&
         !!(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING);

@@ -727,3 +727,19 @@ TEST(cat_coroutine, notify_all_stops_when_a_woken_waiter_takes_another_one)
     /* yield again so the scheduler resumes its walk over the drained queue */
     (void) cat_time_msleep(5);
 }
+
+/* The wait timer must not keep the loop alive: the scheduler wakes the waiter
+ * as soon as every other coroutine finished, not when the timeout expires.
+ * The timeout is only the safety net, so a slow host still passes. */
+TEST(cat_coroutine, wait_all_with_a_timeout_returns_when_the_others_finish)
+{
+    bool finished = false;
+    cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        cat_time_msleep(10);
+        *static_cast<bool *>(data) = true;
+        return nullptr;
+    }, &finished);
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(finished) << "the timeout ended the wait before the coroutine did";
+}

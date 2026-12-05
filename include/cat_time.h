@@ -68,6 +68,9 @@ typedef enum cat_time_flag_e {
     CAT_TIME_FLAG_NONE = 0,
     /* a signal ends the wait early; the caller sees CAT_EINTR or the remaining time */
     CAT_TIME_FLAG_INTERRUPTIBLE = 1 << 0,
+    /* the timer does not keep the loop alive, for a wait that has another way
+     * to be woken and must not hold the scheduler back */
+    CAT_TIME_FLAG_UNREFED = 1 << 1,
 } cat_time_flag_t;
 
 typedef int cat_time_flags_t;
