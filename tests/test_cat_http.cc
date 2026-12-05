@@ -1817,6 +1817,38 @@ static cat_bool_t cat_test_http_run_until_done(cat_http_parser_t *parser, const 
     return cat_true;
 }
 
+/* RFC 2046 limits a quoted boundary to bchars. A parser that drops the bytes it
+ * does not know turns "abc@def" into "abcdef" and then matches a body the sender
+ * framed for a different boundary. */
+TEST(cat_http_parser, a_non_bchar_in_a_quoted_boundary_is_refused)
+{
+    static const char quoted[] =
+        "POST / HTTP/1.1\r\n"
+        "Content-Type: multipart/form-data; boundary=\"abc@def\"\r\n"
+        "\r\n";
+    static const char valid[] =
+        "POST / HTTP/1.1\r\n"
+        "Content-Type: multipart/form-data; boundary=\"abc:def\"\r\n"
+        "\r\n";
+
+    {
+        cat_http_parser_t parser;
+        ASSERT_EQ(cat_http_parser_create(&parser), &parser);
+        cat_http_parser_set_events(&parser, CAT_HTTP_PARSER_EVENTS_ALL);
+        ASSERT_TRUE(cat_test_http_run_to_headers_complete(&parser, quoted, sizeof(quoted) - 1));
+        ASSERT_FALSE(cat_http_parser_is_multipart(&parser)) <<
+            "a quoted boundary with a byte outside bchars must be refused";
+    }
+    {
+        cat_http_parser_t parser;
+        ASSERT_EQ(cat_http_parser_create(&parser), &parser);
+        cat_http_parser_set_events(&parser, CAT_HTTP_PARSER_EVENTS_ALL);
+        ASSERT_TRUE(cat_test_http_run_to_headers_complete(&parser, valid, sizeof(valid) - 1));
+        ASSERT_TRUE(cat_http_parser_is_multipart(&parser)) <<
+            "a quoted boundary of bchars must still be accepted";
+    }
+}
+
 /* A header with an empty value has no value callback, so the next field must
  * start its own name accumulator. Splitting "content-type" across two field
  * names used to enable the multipart path without a content-type header. */
