@@ -430,7 +430,10 @@ static cat_bool_t cat_mutex_try_take(const void *data)
         return cat_false;
     }
 
-    cat_atomic_uint64_store(&mutex->owner, (uint64_t) (uintptr_t) uv_thread_self());
+    cat_atomic_uint64_store(&mutex->owner_thread, (uint64_t) (uintptr_t) uv_thread_self());
+    /* a bare thread has no runtime, and only a BLOCK waiter asks for the holder */
+    cat_atomic_uint64_store(&mutex->owner_coroutine,
+        (uint64_t) (uintptr_t) (cat_globals_available() ? cat_coroutine_get_current() : NULL));
 
     return cat_true;
 }
@@ -495,7 +498,7 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
 
     /* The caller must hold the mutex, and the owner is how that is known. A
      * trylock here would answer for the thread, not for the caller. */
-    if (cat_atomic_uint64_load(&mutex->owner) != (uint64_t) (uintptr_t) uv_thread_self()) {
+    if (cat_atomic_uint64_load(&mutex->owner_coroutine) != (uint64_t) (uintptr_t) current) {
         cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
         return cat_false;
     }
@@ -508,6 +511,8 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
     uv_mutex_lock(&cond->wait.lock);
     cat_thread_wait_enqueue(&park, current);
     cat_atomic_bool_store(&mutex->held, cat_false);
+    cat_atomic_uint64_store(&mutex->owner_thread, 0);
+    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
 
     /* The release has to wake a coroutine that waits for the mutex, the same way
      * an unlock does. */
@@ -561,7 +566,8 @@ CAT_API cat_bool_t cat_mutex_init_ex(cat_mutex_t *mutex, cat_sync_wait_t wait)
     } while (0);
 
     cat_atomic_bool_init(&mutex->held, cat_false);
-    cat_atomic_uint64_init(&mutex->owner, 0);
+    cat_atomic_uint64_init(&mutex->owner_thread, 0);
+    cat_atomic_uint64_init(&mutex->owner_coroutine, 0);
     mutex->wait_mode = wait;
 
     if (unlikely(!cat_thread_wait_init(&mutex->wait))) {
@@ -681,6 +687,11 @@ CAT_API cat_bool_t cat_mutex_unlock(cat_mutex_t *mutex)
         return cat_false;
     }
 
+    /* the holder is released with the lock, so a later condition wait can not
+     * take this caller for the holder */
+    cat_atomic_uint64_store(&mutex->owner_thread, 0);
+    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
+
     uv_mutex_unlock(&mutex->lock);
 
     if (mutex->wait_mode == CAT_SYNC_WAIT_BLOCK) {
@@ -706,7 +717,7 @@ static cat_bool_t cat_cond_block_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_
     timeout = cat_thread_wait_normalize(timeout);
 
     /* The caller must hold the mutex, and the owner is how that is known. */
-    if (unlikely(cat_atomic_uint64_load(&mutex->owner) != (uint64_t) (uintptr_t) uv_thread_self())) {
+    if (unlikely(cat_atomic_uint64_load(&mutex->owner_thread) != (uint64_t) (uintptr_t) uv_thread_self())) {
         cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
         return cat_false;
     }
@@ -717,6 +728,8 @@ static cat_bool_t cat_cond_block_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_
      * release is not lost between the two. */
     uv_mutex_lock(&mutex->wait.lock);
     cat_atomic_bool_store(&mutex->held, cat_false);
+    cat_atomic_uint64_store(&mutex->owner_thread, 0);
+    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
     uv_mutex_unlock(&mutex->lock);
     uv_cond_signal(&mutex->wakeup);
     uv_mutex_unlock(&mutex->wait.lock);

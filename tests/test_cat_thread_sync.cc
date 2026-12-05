@@ -382,6 +382,63 @@ TEST(cat_thread_sync, a_blocking_condition_wakes_a_thread)
     ASSERT_TRUE(cat_mutex_destroy(&state.mutex));
 }
 
+/* The release clears the holder, so a wait after an unlock is refused. */
+TEST(cat_thread_sync, a_parked_condition_wait_needs_the_holder)
+{
+    cat_mutex_t m;
+    cat_cond_t c;
+    ASSERT_TRUE(cat_mutex_init(&m));
+    ASSERT_TRUE(cat_cond_init(&c));
+
+    ASSERT_TRUE(cat_mutex_lock(&m, TEST_IO_TIMEOUT));
+    ASSERT_TRUE(cat_mutex_unlock(&m));
+
+    ASSERT_FALSE(cat_cond_wait(&c, &m, TEST_IO_TIMEOUT));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+
+    cat_cond_destroy(&c);
+    ASSERT_TRUE(cat_mutex_destroy(&m));
+}
+
+/* Two coroutines of one thread share a thread id, so the holder is the
+ * coroutine that took the lock and not the thread. */
+namespace {
+
+struct cond_holder_probe_s {
+    cat_mutex_t *mutex;
+    cat_cond_t *cond;
+    cat_bool_t ret;
+    cat_errno_t error;
+};
+
+} // namespace
+
+TEST(cat_thread_sync, another_coroutine_of_the_same_thread_is_not_the_holder)
+{
+    cat_mutex_t m;
+    cat_cond_t c;
+    ASSERT_TRUE(cat_mutex_init(&m));
+    ASSERT_TRUE(cat_cond_init(&c));
+    ASSERT_TRUE(cat_mutex_lock(&m, TEST_IO_TIMEOUT));
+
+    struct cond_holder_probe_s probe = {&m, &c, cat_true, 0};
+    cat_coroutine_t *other = cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        auto *p = static_cast<cond_holder_probe_s *>(data);
+        p->ret = cat_cond_wait(p->cond, p->mutex, TEST_IO_TIMEOUT);
+        p->error = cat_get_last_error_code();
+        return nullptr;
+    }, &probe);
+    ASSERT_NE(other, nullptr);
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+
+    ASSERT_FALSE(probe.ret) << "the second coroutine must not pass the holder check";
+    ASSERT_EQ(probe.error, CAT_EMISUSE);
+
+    ASSERT_TRUE(cat_mutex_unlock(&m));
+    cat_cond_destroy(&c);
+    ASSERT_TRUE(cat_mutex_destroy(&m));
+}
+
 /* A condition wait needs the caller to hold the mutex, in BLOCK mode too. */
 TEST(cat_thread_sync, a_blocking_condition_wait_needs_the_holder)
 {
