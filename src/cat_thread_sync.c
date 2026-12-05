@@ -220,6 +220,12 @@ static cat_bool_t cat_thread_wait_suspend(struct cat_thread_wait_park_s *park, c
     cat_bool_t woken;
     uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
 
+    /* a waker can take the waiter before this call, and yielding afterwards
+     * would wait for a wakeup that already happened */
+    if (cat_atomic_bool_load(&park->waiter.woken)) {
+        return cat_true;
+    }
+
     park->timer = cat_time_timeout_init(cat_thread_wait_timeout, park,
                                         cat_thread_wait_normalize(timeout));
 

@@ -1933,4 +1933,45 @@ TEST(cat_thread_sync, a_release_beyond_the_count_limit_is_refused)
     sem_case_close(&s);
 }
 
+namespace {
+
+struct cond_wake_ctx_s {
+    cat_mutex_t *mutex;
+    cat_cond_t *cond;
+    cat_bool_t signaled;
+};
+
+} // namespace
+
+TEST(cat_thread_sync, cond_wait_survives_a_signal_that_arrives_before_the_suspend)
+{
+    cat_mutex_t mutex = {};
+    cat_cond_t cond = {};
+    ASSERT_TRUE(cat_mutex_init(&mutex));
+    DEFER(cat_mutex_destroy(&mutex));
+    ASSERT_TRUE(cat_cond_init(&cond));
+    DEFER(cat_cond_destroy(&cond));
+
+    ASSERT_TRUE(cat_mutex_lock(&mutex, CAT_TIMEOUT_FOREVER));
+
+    struct cond_wake_ctx_s ctx = {&mutex, &cond, cat_false};
+
+    /* this coroutine parks on the mutex, so the wait below resumes it while it
+     * releases the mutex, before the waiter suspends */
+    cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        auto *c = static_cast<cond_wake_ctx_s *>(data);
+        if (cat_mutex_lock(c->mutex, 1000)) {
+            c->signaled = cat_true;
+            cat_cond_signal(c->cond);
+            cat_mutex_unlock(c->mutex);
+            cat_time_msleep(1);
+        }
+        return nullptr;
+    }, &ctx);
+
+    ASSERT_TRUE(cat_cond_wait(&cond, &mutex, 1000));
+    ASSERT_TRUE(ctx.signaled);
+    ASSERT_TRUE(cat_mutex_unlock(&mutex));
+}
+
 #endif /* CAT_THREAD_SAFE */
