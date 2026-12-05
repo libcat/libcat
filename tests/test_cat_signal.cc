@@ -63,6 +63,42 @@ TEST(cat_signal, wait_multi)
     ASSERT_TRUE(cat_kill(cat_getpid(), CAT_SIGUSR1));
 }
 
+/* A one shot start let the kernel drop the handler after the first delivery,
+ * so a second signal ended the process while another waiter was still armed. */
+TEST(cat_signal, a_second_signal_finds_its_handler)
+{
+    SKIP_IF(has_debugger() || !cat_env_is_true("TEST_SIGNAL", cat_false));
+    int woken = 0, waits = 0;
+    wait_group wg;
+    for (int i = 0; i < 2; i++) {
+        co([&] {
+            wg++;
+            DEFER(wg--);
+            for (int round = 0; round < 2; round++) {
+                __atomic_add_fetch(&waits, 1, __ATOMIC_SEQ_CST);
+                if (cat_signal_wait(CAT_SIGUSR1, TEST_IO_TIMEOUT)) {
+                    __atomic_add_fetch(&woken, 1, __ATOMIC_SEQ_CST);
+                }
+            }
+        });
+    }
+
+    auto wait_for = [](int *value, int target) {
+        for (int i = 0; i < 2000 && __atomic_load_n(value, __ATOMIC_SEQ_CST) < target; i++) {
+            cat_time_msleep(1);
+        }
+        return __atomic_load_n(value, __ATOMIC_SEQ_CST) >= target;
+    };
+
+    ASSERT_TRUE(wait_for(&waits, 2));
+    ASSERT_TRUE(cat_kill(cat_getpid(), CAT_SIGUSR1));
+    ASSERT_TRUE(wait_for(&woken, 2));
+    /* both arm again before the second signal, which used to kill the process */
+    ASSERT_TRUE(wait_for(&waits, 4));
+    ASSERT_TRUE(cat_kill(cat_getpid(), CAT_SIGUSR1));
+    ASSERT_TRUE(wait_for(&woken, 4));
+}
+
 TEST(cat_signal, invalid_kill)
 {
     const std::array<int, 2> invalid_signals{ CAT_SIGKILL, CAT_SIGSTOP };

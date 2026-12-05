@@ -141,6 +141,12 @@ static void cat_signal_callback(uv_signal_t* handle, int signum)
     cat_signal_t *signal = (cat_signal_t *) handle;
     cat_coroutine_t *coroutine = signal->coroutine;
 
+    /* the handle stays armed until the waiter closes it, so a second delivery
+     * can arrive after the first one already took the coroutine */
+    if (unlikely(coroutine == NULL)) {
+        return;
+    }
+
     signal->coroutine = NULL;
 
     cat_coroutine_schedule(coroutine, SIGNAL, "Signal");
@@ -170,7 +176,10 @@ CAT_API cat_bool_t cat_signal_wait(int signum, cat_timeout_t timeout)
         cat_update_last_error_with_reason(error, "Signal(%d) init failed", signum);
         return cat_false;
     }
-    error = uv_signal_start_oneshot(&signal->signal, cat_signal_callback, signum);
+    /* A one shot start lets the kernel drop the handler to SIG_DFL after the
+     * first delivery, and a second signal then ends the process. The handle is
+     * closed as soon as the waiter resumes, so a persistent start is safe. */
+    error = uv_signal_start(&signal->signal, cat_signal_callback, signum);
     if (unlikely(error != 0)) {
         cat_update_last_error_with_reason(error, "Signal(%d) start failed", signum);
         uv_close(&signal->handle, cat_signal_close_callback);
