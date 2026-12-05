@@ -564,6 +564,9 @@ static cat_bool_t cat_http_parser_solve_multipart_body(cat_http_parser_t *parser
             "multipart body length is too large to consume");
     }
 #endif
+    /* llhttp advances over an identity body without reading it, so the null
+     * buffer only drives its content length accounting. llhttp offers no call
+     * that skips bytes, and the length can not be allocated. */
     ret = cat_http_parser_llhttp_execute(parser, NULL, (size_t) llhttp_remaining) == CAT_HTTP_PARSER_E_OK;
     CAT_ASSERT(ret && "Never fail");
     if (parser->event == CAT_HTTP_PARSER_EVENT_BODY) {
