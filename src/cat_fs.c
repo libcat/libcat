@@ -2783,7 +2783,12 @@ static void cat_fs_flock_data_cleanup(cat_async_t *async)
     if (started) {
         uv_thread_join(&data->tid); // shell we run it in work()?
     }
-    cat_free(data);
+    cat_sys_free(data);
+}
+
+static void cat_fs_flock_data_free(cat_data_t *ptr)
+{
+    cat_sys_free(ptr);
 }
 
 static void cat_fs_flock_shutdown(cat_data_t *ptr)
@@ -2825,13 +2830,13 @@ static cat_always_inline int cat_fs_flock_impl(cat_file_t fd, cat_fs_flock_flags
         cat_update_last_error_with_reason(CAT_EINVAL, "Flock failed");
         return -1;
     }
-    cat_fs_flock_data_t *data = (cat_fs_flock_data_t *) cat_malloc(sizeof(*data));
-#if CAT_ALLOC_HANDLE_ERRORS
-    if (data == NULL) {
+    /* the worker thread reads and writes this structure, so it must not come
+     * from the allocator of one thread */
+    cat_fs_flock_data_t *data = (cat_fs_flock_data_t *) cat_sys_malloc(sizeof(*data));
+    if (unlikely(data == NULL)) {
         cat_update_last_error_of_syscall("Malloc for fs flock failed");
         return -1;
     }
-#endif
     memset(&data->ret, 0, sizeof(data->ret));
     data->fd = fd;
     data->op = op;
@@ -2841,7 +2846,7 @@ static cat_always_inline int cat_fs_flock_impl(cat_file_t fd, cat_fs_flock_flags
     data->shutdown_task = NULL;
     if (data->non_blocking) {
         // operation is non-blocking, things done immediately
-        if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_orig_flock, cat_free_function, data, CAT_TIMEOUT_FOREVER)) {
+        if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_orig_flock, cat_fs_flock_data_free, data, CAT_TIMEOUT_FOREVER)) {
             return -1;
         }
     } else {
