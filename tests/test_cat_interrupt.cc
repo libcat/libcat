@@ -20,6 +20,9 @@
 
 /* cat_api.h does not aggregate the interrupt header yet */
 #include "cat_interrupt.h"
+#ifdef CAT_THREAD_SAFE
+#include "cat_thread.h"
+#endif
 
 #ifdef CAT_OS_WIN
 
@@ -747,6 +750,52 @@ TEST(cat_interrupt, a_runtime_with_a_source_shuts_down)
     ASSERT_TRUE(worker.stop_ok);
     ASSERT_TRUE(worker.shutdown_ok);
     ASSERT_TRUE(worker.close_ok);
+}
+#endif /* CAT_THREAD_SAFE */
+
+
+/* A waiter that leaves must not drop the reference that another waiter still
+ * depends on, or the loop reports a deadlock while it still waits. */
+#if defined(CAT_THREAD_SAFE)
+TEST(cat_interrupt, a_leaving_waiter_keeps_the_poll_for_the_others)
+{
+    int fds[2];
+    ASSERT_EQ(pipe(fds), 0);
+    ASSERT_TRUE(cat_interrupt_source_set(fds[0]));
+    DEFER({
+        cat_interrupt_source_clear();
+        close(fds[0]);
+        close(fds[1]);
+    });
+
+    cat_bool_t long_woke = cat_true;
+    cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        cat_bool_t *woke = static_cast<cat_bool_t *>(data);
+        /* an interrupted wait reports false */
+        *woke = cat_time_wait_ex(CAT_TIMEOUT_FOREVER, CAT_TIME_FLAG_INTERRUPTIBLE);
+        return nullptr;
+    }, &long_woke);
+
+    cat_bool_t short_woke = cat_true;
+    cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        cat_bool_t *woke = static_cast<cat_bool_t *>(data);
+        /* it times out and unregisters while the other waiter stays */
+        *woke = cat_time_wait_ex(5, CAT_TIME_FLAG_INTERRUPTIBLE);
+        return nullptr;
+    }, &short_woke);
+
+    /* an outside writer, so the loop has nothing of its own to stay alive for */
+    cat_thread_t writer = {};
+    ASSERT_TRUE(cat_thread_create(&writer, [](cat_data_t *data) {
+        int fd = *static_cast<int *>(data);
+        cat_sys_usleep(100 * 1000);
+        (void) write(fd, "x", 1);
+    }, &fds[1]));
+    DEFER(cat_thread_join(&writer, TEST_IO_TIMEOUT));
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    ASSERT_FALSE(long_woke) << "the remaining waiter never woke on the source";
+    ASSERT_FALSE(short_woke) << "the short waiter should have timed out";
 }
 #endif /* CAT_THREAD_SAFE */
 
