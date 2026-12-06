@@ -1439,4 +1439,28 @@ TEST(cat_thread, unknown_create_flags_are_refused)
     ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
 }
 
+/* Two callers join one thread at the same time. Only one takes the exit, and
+ * the wait queue is not destroyed under the other one. */
+TEST(cat_thread, two_joiners_claim_the_thread_once)
+{
+    for (int round = 0; round < 200; round++) {
+        cat_thread_t *thread = (cat_thread_t *) cat_malloc(sizeof(*thread));
+        ASSERT_NE(thread, nullptr);
+        ASSERT_TRUE(cat_thread_create(thread, [](void *) {
+            cat_sys_usleep(1000);
+        }, nullptr));
+
+        cat_bool_t first = cat_false;
+        cat_bool_t second = cat_false;
+        co([&] { first = cat_thread_join(thread, TEST_IO_TIMEOUT); });
+        co([&] { second = cat_thread_join(thread, TEST_IO_TIMEOUT); });
+
+        ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT)) << "round " << round;
+        ASSERT_NE(first, second) << "round " << round;
+
+        cat_free(thread);
+    }
+}
+
 #endif /* CAT_THREAD_SAFE */
+
