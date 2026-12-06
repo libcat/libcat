@@ -815,3 +815,62 @@ TEST(cat_coroutine, a_repeated_wake_is_queued_once)
     ASSERT_TRUE(woke);
 }
 #endif
+
+/* The jump wrapper of an embedder, which reads the finished resumer before the
+ * jump returns. This is what swow does to release its own part of the coroutine. */
+namespace {
+
+cat_coroutine_jump_t original_jump = nullptr;
+cat_coroutine_t *observed_finished = nullptr;
+
+void observing_jump(cat_coroutine_t *coroutine, cat_data_t *data, cat_data_t **retval)
+{
+    original_jump(coroutine, data, retval);
+
+    cat_coroutine_t *from = cat_coroutine_get_from(cat_coroutine_get_current());
+    if (from != nullptr && from->state == CAT_COROUTINE_STATE_DEAD) {
+        observed_finished = from;
+    }
+}
+
+} // namespace
+
+/* A coroutine whose storage the embedder owns stays readable inside the jump,
+ * and the field is cleared once the jump returned. */
+TEST(cat_coroutine, an_embedded_resumer_is_visible_inside_the_jump)
+{
+    static cat_coroutine_t storage;
+    original_jump = cat_coroutine_register_jump(observing_jump);
+    DEFER(cat_coroutine_register_jump(original_jump));
+    observed_finished = nullptr;
+
+    cat_coroutine_t *coroutine = cat_coroutine_create_ex(&storage, [](cat_data_t *) -> cat_data_t * {
+        return nullptr;
+    }, 0);
+    ASSERT_NE(coroutine, nullptr);
+    ASSERT_EQ(coroutine, &storage);
+
+    ASSERT_TRUE(cat_coroutine_resume(coroutine, nullptr, nullptr));
+
+    ASSERT_EQ(observed_finished, coroutine);
+    ASSERT_EQ(cat_coroutine_get_from(cat_coroutine_get_current()), nullptr);
+}
+
+/* A coroutine that libcat allocated has no storage left to report, so the field
+ * is cleared inside the jump. */
+TEST(cat_coroutine, an_allocated_resumer_is_not_reported)
+{
+    original_jump = cat_coroutine_register_jump(observing_jump);
+    DEFER(cat_coroutine_register_jump(original_jump));
+    observed_finished = nullptr;
+
+    cat_coroutine_t *coroutine = cat_coroutine_create(NULL, [](cat_data_t *) -> cat_data_t * {
+        return nullptr;
+    });
+    ASSERT_NE(coroutine, nullptr);
+
+    ASSERT_TRUE(cat_coroutine_resume(coroutine, nullptr, nullptr));
+
+    ASSERT_EQ(observed_finished, nullptr);
+    ASSERT_EQ(cat_coroutine_get_from(cat_coroutine_get_current()), nullptr);
+}

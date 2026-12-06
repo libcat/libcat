@@ -83,6 +83,7 @@ typedef uint64_t cat_coroutine_id_t;
     /* built-in runtime (8 ~ 15) */ \
     XX(SCHEDULING,  1 << 8) \
     XX(ACCEPT_DATA, 1 << 9) \
+    XX(RESUMER_FINISHED, 1 << 10) \
     /* for user (16 ~ 31) */ \
     XX(USR1,  1 << 16) XX(USR2,  1 << 17) XX(USR3,  1 << 18) XX(USR4,  1 << 19) \
     XX(USR5,  1 << 20) XX(USR6,  1 << 21) XX(USR7,  1 << 22) XX(USR8,  1 << 23) \

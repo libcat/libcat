@@ -930,9 +930,17 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 #endif
     /* close the coroutine if it is finished */
     if (unlikely(coroutine->state == CAT_COROUTINE_STATE_DEAD)) {
+        /* the storage may go away with the release, so this is read first */
+        cat_bool_t allocated = !!(coroutine->flags & CAT_COROUTINE_FLAG_ALLOCATED);
         cat_coroutine_free(coroutine);
-        /* the resumer is gone, so the field must not keep pointing at it */
-        current_coroutine->from = NULL;
+        if (allocated) {
+            /* the storage is gone, so the field must not keep pointing at it */
+            current_coroutine->from = NULL;
+        } else {
+            /* the embedder owns this storage and reads the field to release its
+             * own part, which happens before the jump returns */
+            current_coroutine->flags |= CAT_COROUTINE_FLAG_RESUMER_FINISHED;
+        }
     }
 
     if (retval != NULL) {
@@ -978,6 +986,16 @@ static cat_always_inline cat_bool_t cat_coroutine_check_resumability(const cat_c
             CAT_LOG_DEBUG_D(COROUTINE, "coroutine_" #action "(to: " CAT_COROUTINE_ID_FMT ")", to->id); \
         } \
     });
+
+static cat_always_inline void cat_coroutine_clear_finished_resumer(cat_coroutine_t *coroutine)
+{
+    /* the embedder read the finished resumer inside the jump, and its storage
+     * may be gone by now, so the field is cleared without looking at it */
+    if (unlikely(coroutine->flags & CAT_COROUTINE_FLAG_RESUMER_FINISHED)) {
+        coroutine->flags &= ~CAT_COROUTINE_FLAG_RESUMER_FINISHED;
+        coroutine->from = NULL;
+    }
+}
 
 CAT_API cat_bool_t cat_coroutine_resume(cat_coroutine_t *coroutine, cat_data_t *data, cat_data_t **retval)
 {
@@ -1037,6 +1055,7 @@ CAT_API cat_bool_t cat_coroutine_resume(cat_coroutine_t *coroutine, cat_data_t *
     } while (0);
 
     cat_coroutine_jump(coroutine, data, retval);
+    cat_coroutine_clear_finished_resumer(CAT_COROUTINE_G(current));
 
     return cat_true;
 }
@@ -1073,6 +1092,7 @@ CAT_API cat_bool_t cat_coroutine_yield(cat_data_t *data, cat_data_t **retval)
     coroutine->next = NULL;
 
     cat_coroutine_jump(coroutine, data, retval);
+    cat_coroutine_clear_finished_resumer(current_coroutine);
 
     return cat_true;
 }
