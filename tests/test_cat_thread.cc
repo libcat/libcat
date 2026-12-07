@@ -1462,5 +1462,183 @@ TEST(cat_thread, two_joiners_claim_the_thread_once)
     }
 }
 
+/* Two operating system threads join the same thread at once. The loser may be
+ * on its way into the wait queue while the winner finishes, so the queue is
+ * released by the last caller rather than by the winner. */
+TEST(cat_thread, two_threads_join_one_thread_at_once)
+{
+    for (int round = 0; round < 200; round++) {
+        cat_thread_t *thread = (cat_thread_t *) cat_malloc(sizeof(*thread));
+        ASSERT_NE(thread, nullptr);
+        ASSERT_TRUE(cat_thread_create(thread, [](void *) {
+            cat_sys_usleep(1000);
+        }, nullptr));
+
+        cat_bool_t first = cat_false;
+        cat_bool_t second = cat_false;
+        struct plain_join_s {
+            cat_thread_t *thread;
+            cat_bool_t *result;
+        } args[2] = {{thread, &first}, {thread, &second}};
+
+        uv_thread_t ids[2];
+        for (int index = 0; index < 2; index++) {
+            ASSERT_EQ(uv_thread_create(&ids[index], [](void *data) {
+                auto *arg = static_cast<plain_join_s *>(data);
+                if (!cat_runtime_init_all() || !cat_run(CAT_RUN_EASY)) {
+                    return;
+                }
+                *arg->result = cat_thread_join(arg->thread, TEST_IO_TIMEOUT);
+                (void) cat_stop();
+                (void) cat_runtime_shutdown_all();
+                (void) cat_runtime_close_all();
+            }, &args[index]), 0);
+        }
+        for (int index = 0; index < 2; index++) {
+            ASSERT_EQ(uv_thread_join(&ids[index]), 0);
+        }
+
+        ASSERT_NE(first, second) << "round " << round;
+        cat_free(thread);
+    }
+}
+
+/* The queue of a joined thread is released once. A later join reaches the exit
+ * again and must not release it a second time. */
+TEST(cat_thread, a_join_after_a_join_does_not_release_the_queue_again)
+{
+    cat_thread_t *thread = (cat_thread_t *) cat_malloc(sizeof(*thread));
+    ASSERT_NE(thread, nullptr);
+    ASSERT_TRUE(cat_thread_create(thread, [](void *) {
+        cat_sys_usleep(1000);
+    }, nullptr));
+
+    ASSERT_TRUE(cat_thread_join(thread, TEST_IO_TIMEOUT));
+
+    for (int round = 0; round < 3; round++) {
+        ASSERT_FALSE(cat_thread_join(thread, 0));
+        ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+    }
+
+    cat_free(thread);
+}
+
+/* Timed-out joiners racing with the winning joiner must not destroy the join
+ * queue before uv_thread_join() finishes and every active joiner leaves. */
+TEST(cat_thread, timed_out_joiners_racing_winner_keep_join_queue_alive)
+{
+    for (int round = 0; round < 50; round++) {
+        cat_thread_t *thread = (cat_thread_t *) cat_malloc(sizeof(*thread));
+        ASSERT_NE(thread, nullptr);
+        ASSERT_TRUE(cat_thread_create(thread, [](void *) {
+            cat_sys_usleep(3000);
+        }, nullptr));
+
+        std::atomic<bool> stop{false};
+        struct probe_s {
+            cat_thread_t *thread;
+            std::atomic<bool> *stop;
+        } probe = {thread, &stop};
+
+        uv_thread_t prober;
+        ASSERT_EQ(uv_thread_create(&prober, [](void *data) {
+            auto *p = static_cast<probe_s *>(data);
+            if (!cat_runtime_init_all() || !cat_run(CAT_RUN_EASY)) {
+                return;
+            }
+            while (!p->stop->load(std::memory_order_relaxed)) {
+                if (cat_thread_join(p->thread, 0)) {
+                    p->stop->store(true, std::memory_order_relaxed);
+                    break;
+                }
+            }
+            (void) cat_stop();
+            (void) cat_runtime_shutdown_all();
+            (void) cat_runtime_close_all();
+        }, &probe), 0);
+
+        cat_bool_t main_won = cat_thread_join(thread, TEST_IO_TIMEOUT);
+        stop.store(true, std::memory_order_relaxed);
+        ASSERT_EQ(uv_thread_join(&prober), 0);
+
+        if (!main_won) {
+            ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+        }
+        ASSERT_FALSE(cat_thread_join(thread, 0));
+        ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+
+        cat_free(thread);
+    }
+}
+
+/* The winner may free the thread object as soon as cat_thread_join() returns
+ * cat_true, without a concurrent joiner reading freed memory */
+TEST(cat_thread, losing_joiner_does_not_touch_thread_freed_by_winner)
+{
+    cat_thread_t *thread = (cat_thread_t *) cat_malloc(sizeof(*thread));
+    ASSERT_NE(thread, nullptr);
+    ASSERT_TRUE(cat_thread_create(thread, [](void *) {
+        cat_sys_usleep(20000);
+    }, nullptr));
+
+    int results[2] = { -1, -1 };
+    int finished = 0;
+
+    for (int index = 0; index < 2; index++) {
+        co([thread, &results, &finished, index] {
+            cat_bool_t joined = cat_thread_join(thread, TEST_IO_TIMEOUT);
+            results[index] = joined ? 1 : 0;
+            if (joined) {
+                cat_free(thread);
+            }
+            finished++;
+        });
+    }
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    ASSERT_EQ(finished, 2);
+    EXPECT_EQ(results[0] + results[1], 1);
+}
+
+TEST(cat_thread, losing_os_thread_joiner_does_not_touch_thread_freed_by_winner)
+{
+    for (int round = 0; round < 50; round++) {
+        cat_thread_t *thread = (cat_thread_t *) cat_malloc(sizeof(*thread));
+        ASSERT_NE(thread, nullptr);
+        ASSERT_TRUE(cat_thread_create(thread, [](void *) {
+            cat_sys_usleep(2000);
+        }, nullptr));
+
+        cat_bool_t results[2] = { cat_false, cat_false };
+        struct join_arg_s {
+            cat_thread_t *thread;
+            cat_bool_t *result;
+        } args[2] = { { thread, &results[0] }, { thread, &results[1] } };
+
+        uv_thread_t ids[2];
+        for (int index = 0; index < 2; index++) {
+            ASSERT_EQ(uv_thread_create(&ids[index], [](void *data) {
+                auto *arg = static_cast<join_arg_s *>(data);
+                if (!cat_runtime_init_all() || !cat_run(CAT_RUN_EASY)) {
+                    return;
+                }
+                cat_bool_t won = cat_thread_join(arg->thread, TEST_IO_TIMEOUT);
+                *arg->result = won;
+                if (won) {
+                    cat_free(arg->thread);
+                }
+                (void) cat_stop();
+                (void) cat_runtime_shutdown_all();
+                (void) cat_runtime_close_all();
+            }, &args[index]), 0);
+        }
+        for (int index = 0; index < 2; index++) {
+            ASSERT_EQ(uv_thread_join(&ids[index]), 0);
+        }
+
+        ASSERT_NE(results[0], results[1]) << "round " << round;
+    }
+}
+
 #endif /* CAT_THREAD_SAFE */
 
