@@ -182,3 +182,81 @@ TEST(cat_async, reject_cleanup_while_waiting)
     ASSERT_TRUE(wg());
     ASSERT_TRUE(completed);
 }
+
+/* The handle may still be closing when the caller asks again, so a later call
+ * is refused instead of reaching uv_close a second time or overwriting the
+ * cleanup callback. */
+TEST(cat_async, closing_twice_is_refused)
+{
+    cat_async_t *async = cat_async_create(nullptr);
+    ASSERT_NE(async, nullptr);
+
+    ASSERT_TRUE(cat_async_close(async, nullptr));
+    /* the loop has not run yet, so the handle is closing but still alive */
+    ASSERT_FALSE(cat_async_close(async, nullptr));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+
+    /* a wait after the close would park on a handle that its callback frees */
+    ASSERT_FALSE(cat_async_wait_and_close(async, nullptr, TEST_IO_TIMEOUT));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+}
+
+/* A cleanup waits for the notify callback, so cat_async_close refuses while
+ * the handle is closing. cat_async_force_close closes the handle when no thread
+ * will notify it and preserves the cleanup callback of the first call */
+TEST(cat_async, cleanup_then_force_close_runs_the_cleanup)
+{
+    static int calls;
+    calls = 0;
+
+    cat_async_t *async = cat_async_create(nullptr);
+    ASSERT_NE(async, nullptr);
+
+    ASSERT_TRUE(cat_async_cleanup(async, [](cat_async_t *) {
+        calls++;
+    }));
+    ASSERT_FALSE(cat_async_close(async, nullptr));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+    ASSERT_TRUE(cat_time_delay(1));
+    ASSERT_EQ(calls, 0);
+
+    ASSERT_TRUE(cat_async_force_close(async, nullptr));
+    ASSERT_TRUE(cat_time_delay(1));
+    ASSERT_EQ(calls, 1);
+}
+
+TEST(cat_async, close_after_cleanup_keeps_handle_for_pending_notify)
+{
+    static std::atomic<int> cleanup_calls;
+    cleanup_calls = 0;
+
+    cat_async_t *async = cat_async_create(nullptr);
+    ASSERT_NE(async, nullptr);
+
+    uv_sem_t go;
+    ASSERT_EQ(uv_sem_init(&go, 0), 0);
+    uv_thread_t worker;
+    struct worker_ctx_s {
+        uv_sem_t *go;
+        cat_async_t *async;
+    } ctx = { &go, async };
+    ASSERT_EQ(uv_thread_create(&worker, [](void *arg) {
+        auto *wctx = static_cast<worker_ctx_s *>(arg);
+        uv_sem_wait(wctx->go);
+        (void) cat_async_notify(wctx->async);
+    }, &ctx), 0);
+
+    ASSERT_TRUE(cat_async_cleanup(async, [](cat_async_t *) { cleanup_calls++; }));
+    ASSERT_FALSE(cat_async_close(async, nullptr));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EINVAL);
+
+    /* Let the loop run a round before the worker notifies */
+    ASSERT_TRUE(cat_time_delay(10));
+    EXPECT_EQ(cleanup_calls.load(), 0);
+    uv_sem_post(&go);
+    ASSERT_EQ(uv_thread_join(&worker), 0);
+    ASSERT_TRUE(cat_time_delay(10));
+
+    EXPECT_EQ(cleanup_calls.load(), 1);
+    uv_sem_destroy(&go);
+}
