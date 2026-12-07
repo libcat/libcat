@@ -217,6 +217,9 @@ CAT_API cat_bool_t cat_interrupt_source_set(cat_os_socket_t fd)
     cat_interrupt_poll_retire();
     CAT_EVENT_G(interrupt_poll) = poll;
     CAT_EVENT_G(interrupt_fd) = fd;
+    /* a waiter that is already registered depends on this handle, and the new
+     * one starts unreferenced */
+    cat_interrupt_poll_ref();
 
 
     return cat_true;

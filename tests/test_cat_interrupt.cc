@@ -800,3 +800,46 @@ TEST(cat_interrupt, a_leaving_waiter_keeps_the_poll_for_the_others)
 #endif /* CAT_THREAD_SAFE */
 
 #endif /* CAT_OS_WIN */
+
+
+/* A source that is replaced while a waiter depends on it must keep the loop
+ * alive, or the waiter never sees the new source. */
+#if defined(CAT_THREAD_SAFE) && !defined(CAT_OS_WIN)
+TEST(cat_interrupt, replacing_the_source_keeps_the_poll_referenced)
+{
+    int first[2];
+    int second[2];
+    ASSERT_EQ(pipe(first), 0);
+    ASSERT_EQ(pipe(second), 0);
+    ASSERT_TRUE(cat_interrupt_source_set(first[0]));
+    DEFER({
+        cat_interrupt_source_clear();
+        close(first[0]);
+        close(first[1]);
+        close(second[0]);
+        close(second[1]);
+    });
+
+    cat_bool_t woke = cat_true;
+    cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        cat_bool_t *p = static_cast<cat_bool_t *>(data);
+        *p = cat_time_wait_ex(CAT_TIMEOUT_FOREVER, CAT_TIME_FLAG_INTERRUPTIBLE);
+        return nullptr;
+    }, &woke);
+
+    /* replace the watched source while the waiter is parked */
+    ASSERT_TRUE(cat_interrupt_source_set(second[0]));
+
+    /* an outside writer, so the loop has no handle of its own to stay alive for */
+    cat_thread_t writer = {};
+    ASSERT_TRUE(cat_thread_create(&writer, [](void *data) {
+        int fd = *static_cast<int *>(data);
+        cat_sys_usleep(100 * 1000);
+        (void) write(fd, "x", 1);
+    }, &second[1]));
+    DEFER(cat_thread_join(&writer, TEST_IO_TIMEOUT));
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    ASSERT_FALSE(woke) << "the waiter never woke on the new source";
+}
+#endif
