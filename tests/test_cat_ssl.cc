@@ -1453,6 +1453,12 @@ TEST(cat_ssl, a_self_signed_peer_still_has_its_name_checked)
 
     auto perform = [&paths](const char *peer_name) -> cat_bool_t {
         cat_socket_t server, client, connection;
+        cat_socket_init(&server);
+        cat_socket_init(&client);
+        cat_socket_init(&connection);
+        DEFER(if (cat_socket_is_available(&server)) { cat_socket_close(&server); });
+        DEFER(if (cat_socket_is_available(&client)) { cat_socket_close(&client); });
+        DEFER(if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); });
         if (cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4) != &server ||
             !cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0) ||
             !cat_socket_listen(&server, TEST_SERVER_BACKLOG) ||
@@ -1463,9 +1469,6 @@ TEST(cat_ssl, a_self_signed_peer_still_has_its_name_checked)
             !cat_socket_accept(&server, &connection)) {
             return cat_false;
         }
-        DEFER(cat_socket_close(&server));
-        DEFER(cat_socket_close(&client));
-        DEFER(cat_socket_close(&connection));
 
         cat_socket_crypto_options_t server_options, client_options;
         cat_socket_crypto_options_init(&server_options, cat_false);
@@ -1492,6 +1495,74 @@ TEST(cat_ssl, a_self_signed_peer_still_has_its_name_checked)
 
     ASSERT_TRUE(perform("localhost")) << "a matching name must be accepted";
     ASSERT_FALSE(perform("wrong.invalid")) << "a mismatched name must be refused";
+}
+
+TEST(cat_ssl, default_trust_rejection_sets_cert_error)
+{
+    X509KeyCertPairConfig config = {
+        {"keyType", "RSA2048"},
+        {"C", "CN"},
+        {"O", "Test"},
+        {"CN", "localhost"},
+        {"notBeforeOffsetSeconds", 0},
+        {"notAfterOffsetSeconds", 30 * 86400},
+        {"keyUsage", "critical,digitalSignature,keyEncipherment"},
+        {"extKeyUsage", "critical,serverAuth"},
+        {"basicConstraints", "critical,CA:FALSE"},
+        {"subjectAltName", "DNS:localhost,IP:127.0.0.1"},
+    };
+    auto pair = X509KeyCertPair::create(config);
+    ASSERT_NE(pair, nullptr);
+    auto paths = pair->exportPEMs();
+
+    cat_ssl_context_t *server_ctx = cat_ssl_context_create(CAT_SSL_METHOD_TLS, CAT_SSL_PROTOCOLS_DEFAULT);
+    ASSERT_NE(server_ctx, nullptr);
+    DEFER(cat_ssl_context_close(server_ctx));
+    ASSERT_TRUE(cat_ssl_context_set_certificate(server_ctx, paths.cert, paths.key));
+
+    cat_ssl_context_t *client_ctx = cat_ssl_context_create(CAT_SSL_METHOD_TLS, CAT_SSL_PROTOCOLS_DEFAULT);
+    ASSERT_NE(client_ctx, nullptr);
+    DEFER(cat_ssl_context_close(client_ctx));
+    cat_ssl_context_enable_verify_peer(client_ctx);
+#ifdef CAT_OS_WIN
+    cat_ssl_context_configure_cert_verify_callback(client_ctx);
+#endif
+
+    cat_ssl_t server = {};
+    ASSERT_EQ(cat_ssl_create(&server, server_ctx), &server);
+    DEFER(cat_ssl_close(&server));
+    cat_ssl_set_accept_state(&server);
+
+    cat_ssl_t client = {};
+    ASSERT_EQ(cat_ssl_create(&client, client_ctx), &client);
+    DEFER(cat_ssl_close(&client));
+    client.verify_peer = cat_true;
+    client.allow_self_signed = cat_true;
+    client.expected_peer_name = cat_strdup("wrong.invalid");
+    cat_ssl_set_connect_state(&client);
+
+    cat_clear_last_error();
+    char buf[CAT_SSL_BUFFER_SIZE];
+    bool failed = false;
+    for (int step = 0; step < 16; step++) {
+        int rc = SSL_do_handshake(client.connection);
+        if (rc <= 0 && SSL_get_error(client.connection, rc) == SSL_ERROR_SSL) {
+            failed = true;
+            break;
+        }
+        int n = cat_ssl_read_encrypted_bytes(&client, buf, sizeof(buf));
+        if (n > 0) {
+            ASSERT_EQ(cat_ssl_write_encrypted_bytes(&server, buf, (size_t) n), n);
+        }
+        (void) SSL_do_handshake(server.connection);
+        n = cat_ssl_read_encrypted_bytes(&server, buf, sizeof(buf));
+        if (n > 0) {
+            ASSERT_EQ(cat_ssl_write_encrypted_bytes(&client, buf, (size_t) n), n);
+        }
+    }
+    ASSERT_TRUE(failed);
+    EXPECT_EQ(cat_get_last_error_code(), CAT_ECERT);
+    EXPECT_NE(client.failed_peer_certificate, nullptr);
 }
 
 #endif
