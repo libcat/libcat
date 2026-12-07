@@ -874,3 +874,23 @@ TEST(cat_coroutine, an_allocated_resumer_is_not_reported)
     ASSERT_EQ(observed_finished, nullptr);
     ASSERT_EQ(cat_coroutine_get_from(cat_coroutine_get_current()), nullptr);
 }
+
+/* A zero timeout asks whether the others are done, without waiting. */
+TEST(cat_coroutine, wait_all_with_a_zero_timeout_reports_the_state)
+{
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(0));
+
+    bool finished = false;
+    cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+        cat_time_msleep(10);
+        *static_cast<bool *>(data) = true;
+        return nullptr;
+    }, &finished);
+
+    ASSERT_FALSE(cat_coroutine_wait_all_ex(0));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_ETIMEDOUT);
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(finished);
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(0));
+}

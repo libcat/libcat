@@ -1327,6 +1327,18 @@ CAT_API cat_bool_t cat_coroutine_wait_all_ex(cat_timeout_t timeout)
     cat_queue_push_back(&CAT_COROUTINE_G(waiters), &coroutine->waiter.node);
     CAT_COROUTINE_G(waiter_count)++;
 
+    if (timeout == 0) {
+        /* a zero timeout asks for the state now, and the counter holds it */
+        done = !cat_coroutine_is_unfinished();
+        CAT_COROUTINE_G(waiter_count)--;
+        cat_queue_remove(&coroutine->waiter.node);
+        if (!done) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Wait all timed out");
+            return cat_false;
+        }
+        return cat_true;
+    }
+
     /* usually, it will be unlocked by event scheduler. The timer must not keep
      * the loop alive, or the scheduler never reaches the point that unlocks it */
     ret = cat_time_wait_ex(timeout, CAT_TIME_FLAG_UNREFED);
