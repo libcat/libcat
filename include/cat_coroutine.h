@@ -123,10 +123,15 @@ typedef cat_data_t *(*cat_coroutine_function_t)(cat_data_t *data);
 
 typedef struct cat_coroutine_s cat_coroutine_t;
 
-/* The state of the wakeup node, guarded by the wakeup lock of the owning thread. */
+#define CAT_COROUTINE_WAKEUP_STATE_MAP(XX) \
+    XX(NONE,   0) \
+    XX(QUEUED, 1 << 0) \
+    XX(CLOSED, 1 << 1) \
+
 typedef enum cat_coroutine_wakeup_state_e {
-    CAT_COROUTINE_WAKEUP_STATE_IDLE = 0,
-    CAT_COROUTINE_WAKEUP_STATE_QUEUED = 1,
+#define CAT_COROUTINE_WAKEUP_STATE_GEN(name, value) CAT_ENUM_GEN(CAT_COROUTINE_WAKEUP_STATE_, name, value)
+    CAT_COROUTINE_WAKEUP_STATE_MAP(CAT_COROUTINE_WAKEUP_STATE_GEN)
+#undef CAT_COROUTINE_WAKEUP_STATE_GEN
 } cat_coroutine_wakeup_state_t;
 
 struct cat_coroutine_s
@@ -148,14 +153,8 @@ struct cat_coroutine_s
      * thread.
      */
     void *wakeup_target;
-    /* the queue of that thread, in its globals */
-    cat_queue_t *wakeup_queue;
-    /*
-     * Whether the node above sits in that queue. A waker on another thread sets
-     * it under the wakeup lock, and the owner clears it when it takes the node,
-     * so one wake is queued once and a release can unlink it.
-     */
-    cat_atomic_int32_t wakeup_state;
+    /* state of wakeup_node above, guarded by wakeup_lock of the owning thread */
+    cat_atomic_uint32_t wakeup_state;
 
 
     cat_msec_t start_time;

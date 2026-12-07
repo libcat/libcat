@@ -169,10 +169,26 @@ static cat_coroutine_globals_t *cat_coroutine_own_block(void)
 
 CAT_API CAT_GLOBALS_DECLARE(cat_coroutine);
 
+static cat_always_inline void cat_coroutine_unlink_queued_wake(cat_coroutine_t *coroutine)
+{
+    if (unlikely(cat_atomic_uint32_load(&coroutine->wakeup_state) & CAT_COROUTINE_WAKEUP_STATE_QUEUED)) {
+        uint32_t state;
+        uv_mutex_lock(&CAT_COROUTINE_G(wakeup_lock));
+        state = cat_atomic_uint32_load(&coroutine->wakeup_state);
+        if (state & CAT_COROUTINE_WAKEUP_STATE_QUEUED) {
+            cat_queue_remove(&coroutine->wakeup.wakeup_node);
+            cat_atomic_uint32_store(&coroutine->wakeup_state,
+                state & ~CAT_COROUTINE_WAKEUP_STATE_QUEUED);
+        }
+        uv_mutex_unlock(&CAT_COROUTINE_G(wakeup_lock));
+    }
+}
+
 CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine)
 {
     cat_coroutine_globals_t *target;
     uv_async_t *handle;
+    uint32_t state;
 
     if (unlikely(coroutine == NULL)) {
         cat_update_last_error(CAT_EINVAL, "The coroutine is null");
@@ -208,14 +224,14 @@ CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine)
     }
 
     uv_mutex_lock(&target->wakeup_lock);
-    if (cat_atomic_int32_load(&coroutine->wakeup_state) != CAT_COROUTINE_WAKEUP_STATE_IDLE) {
-        /* the queue holds this request already, and a second node in it would
-         * corrupt the list */
+    state = cat_atomic_uint32_load(&coroutine->wakeup_state);
+    if (state & (CAT_COROUTINE_WAKEUP_STATE_QUEUED | CAT_COROUTINE_WAKEUP_STATE_CLOSED)) {
+        /* the queue already holds this request or the coroutine is closing */
         uv_mutex_unlock(&target->wakeup_lock);
         return;
     }
     coroutine->wakeup.wakeup_coroutine = coroutine;
-    cat_atomic_int32_store(&coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_QUEUED);
+    cat_atomic_uint32_store(&coroutine->wakeup_state, state | CAT_COROUTINE_WAKEUP_STATE_QUEUED);
     cat_queue_push_back(&target->wakeup_queue, &coroutine->wakeup.wakeup_node);
     uv_mutex_unlock(&target->wakeup_lock);
 
@@ -238,9 +254,13 @@ CAT_API void cat_coroutine_park_begin(void)
 CAT_API void cat_coroutine_park_end(void)
 {
     uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+    cat_coroutine_t *current = CAT_COROUTINE_G(current);
 
     if (handle != NULL && --CAT_COROUTINE_G(parked) == 0) {
         uv_unref((uv_handle_t *) handle);
+    }
+    if (current != NULL) {
+        cat_coroutine_unlink_queued_wake(current);
     }
 }
 
@@ -279,7 +299,12 @@ CAT_API void cat_coroutine_run_wakeups(void)
         cat_queue_remove(&coroutine->wakeup.wakeup_node);
         /* the node is out of every list now, so a release during the resume
          * below must not try to unlink it again */
-        cat_atomic_int32_store(&coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_IDLE);
+        cat_atomic_uint32_store(&coroutine->wakeup_state,
+            cat_atomic_uint32_load(&coroutine->wakeup_state) & ~CAT_COROUTINE_WAKEUP_STATE_QUEUED);
+        if (coroutine->state != CAT_COROUTINE_STATE_WAITING) {
+            /* the wake is stale, a coroutine that is not parked can not be resumed */
+            continue;
+        }
         cat_coroutine_schedule(coroutine, COROUTINE, "Woken by another thread");
     }
 }
@@ -384,8 +409,7 @@ CAT_API cat_bool_t cat_coroutine_runtime_init(void)
         main_coroutine->tsan_fiber = __tsan_get_current_fiber();
 #endif
         main_coroutine->wakeup_target = cat_coroutine_own_block();
-        main_coroutine->wakeup_queue = &CAT_COROUTINE_G(wakeup_queue);
-        cat_atomic_int32_init(&main_coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_IDLE);
+        cat_atomic_uint32_init(&main_coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_NONE);
         CAT_COROUTINE_G(main) = main_coroutine;
         CAT_COROUTINE_G(current) = main_coroutine;
 
@@ -729,8 +753,7 @@ CAT_API cat_coroutine_t *cat_coroutine_create_ex(cat_coroutine_t *coroutine, cat
 
     /* init coroutine properties */
     coroutine->wakeup_target = cat_coroutine_own_block();
-    coroutine->wakeup_queue = &CAT_COROUTINE_G(wakeup_queue);
-    cat_atomic_int32_init(&coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_IDLE);
+    cat_atomic_uint32_init(&coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_NONE);
     coroutine->id = CAT_COROUTINE_G(last_id)++;
     coroutine->flags = flags | CAT_COROUTINE_FLAG_ACCEPT_DATA;
     coroutine->state = CAT_COROUTINE_STATE_WAITING;
@@ -782,19 +805,22 @@ CAT_API void cat_coroutine_free(cat_coroutine_t *coroutine)
 {
     CAT_LOG_DEBUG(COROUTINE, "coroutine_close(id: " CAT_COROUTINE_ID_FMT ")", coroutine->id);
     CAT_ASSERT(!cat_coroutine_is_alive(coroutine) && "Coroutine can not be forced to close when it is running or waiting");
-    /* a release while the node still sits in the wakeup queue has to unlink it,
-     * and the waker on the other thread holds the same lock */
-    if (unlikely(cat_atomic_int32_load(&coroutine->wakeup_state) != CAT_COROUTINE_WAKEUP_STATE_IDLE)) {
-        cat_coroutine_globals_t *target = coroutine->wakeup_target;
+    /* Unlink any queued wake and mark the coroutine closed under wakeup_lock
+     * so no late cross-thread wake can enqueue it after close begins */
+    do {
+        cat_coroutine_globals_t *target = (cat_coroutine_globals_t *) coroutine->wakeup_target;
         if (target != NULL) {
+            uint32_t state;
             uv_mutex_lock(&target->wakeup_lock);
-            if (cat_atomic_int32_load(&coroutine->wakeup_state) != CAT_COROUTINE_WAKEUP_STATE_IDLE) {
+            state = cat_atomic_uint32_load(&coroutine->wakeup_state);
+            if (state & CAT_COROUTINE_WAKEUP_STATE_QUEUED) {
                 cat_queue_remove(&coroutine->wakeup.wakeup_node);
-                cat_atomic_int32_store(&coroutine->wakeup_state, CAT_COROUTINE_WAKEUP_STATE_IDLE);
             }
+            cat_atomic_uint32_store(&coroutine->wakeup_state,
+                (state & ~CAT_COROUTINE_WAKEUP_STATE_QUEUED) | CAT_COROUTINE_WAKEUP_STATE_CLOSED);
             uv_mutex_unlock(&target->wakeup_lock);
         }
-    }
+    } while (0);
 #ifdef CAT_COROUTINE_USE_THREAD_CONTEXT
     if (coroutine->start_time == 0) {
         coroutine->state = CAT_COROUTINE_STATE_DEAD;
@@ -867,6 +893,10 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
     cat_coroutine_t *current_coroutine = CAT_COROUTINE_G(current);
 
     CAT_ASSERT((data == NULL || (coroutine->flags & CAT_COROUTINE_FLAG_ACCEPT_DATA)) && "Coroutine does not accept data");
+
+    /* the coroutine runs now, so a queued wake for it is stale. A wake that
+     * arrived before the switch is carried by its park flag */
+    cat_coroutine_unlink_queued_wake(coroutine);
 
     /* global switches++ */
     CAT_COROUTINE_G(switches)++;

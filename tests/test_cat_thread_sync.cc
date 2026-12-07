@@ -2040,4 +2040,88 @@ TEST(cat_thread_sync, cond_wait_survives_a_signal_that_arrives_before_the_suspen
     ASSERT_TRUE(cat_mutex_unlock(&mutex));
 }
 
+/* Explicitly resuming a coroutine parked in a thread-sync wait must cancel the
+ * wait instead of looping back into yield(). */
+TEST(cat_thread_sync, canceling_parked_mutex_wait_returns_canceled)
+{
+    cat_mutex_t m = {};
+    ASSERT_TRUE(cat_mutex_init(&m));
+    DEFER(cat_mutex_destroy(&m));
+
+    ASSERT_TRUE(cat_mutex_lock(&m, CAT_TIMEOUT_FOREVER));
+
+    cat_bool_t locked = cat_true;
+    cat_errno_t error = 0;
+    bool finished = false;
+    cat_coroutine_t *waiter = co([&] {
+        locked = cat_mutex_lock(&m, CAT_TIMEOUT_FOREVER);
+        error = cat_get_last_error_code();
+        finished = true;
+    });
+    ASSERT_FALSE(finished);
+
+    ASSERT_TRUE(cat_coroutine_resume(waiter, nullptr, nullptr));
+    ASSERT_TRUE(finished);
+    ASSERT_FALSE(locked);
+    ASSERT_EQ(error, CAT_ECANCELED);
+    ASSERT_FALSE(cat_thread_wait_is_parked(&m.wait));
+
+    ASSERT_TRUE(cat_mutex_unlock(&m));
+}
+
+/* A cross-thread wake that races with a waiter returning immediately and
+ * freeing its coroutine must not touch the freed coroutine after unlock */
+TEST(cat_thread_sync, cross_thread_wake_does_not_touch_freed_fast_returning_waiter)
+{
+    cat_thread_wait_t wait;
+    ASSERT_TRUE(cat_thread_wait_init(&wait));
+    DEFER(cat_thread_wait_destroy(&wait));
+
+    std::atomic<bool> stop{false};
+    std::atomic<int> woken_count{0};
+    std::thread waker([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            if (cat_thread_wait_wake(&wait)) {
+                woken_count.fetch_add(1, std::memory_order_relaxed);
+            }
+        }
+    });
+
+    constexpr int rounds = 400;
+    for (int i = 0; i < rounds; i++) {
+        co([&] {
+            (void) cat_thread_wait_park(&wait, TEST_IO_TIMEOUT);
+        });
+        ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    waker.join();
+    ASSERT_EQ(woken_count.load(), rounds);
+}
+
+/* A cross-thread wake that arrives after the waiter already consumed its flag
+ * must be dropped and must not cancel a subsequent delay. */
+TEST(cat_thread_sync, late_cross_thread_wake_does_not_cancel_next_delay)
+{
+    cat_thread_wait_t wait = {};
+    ASSERT_TRUE(cat_thread_wait_init(&wait));
+    DEFER(cat_thread_wait_destroy(&wait));
+
+    std::atomic<bool> stop{false};
+    std::thread waker([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            cat_thread_wait_wake_all(&wait);
+        }
+    });
+
+    for (int i = 0; i < 100; i++) {
+        ASSERT_TRUE(cat_thread_wait_park(&wait, 1000));
+        ASSERT_EQ(cat_time_delay(1), CAT_RET_OK) << "round " << i;
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    waker.join();
+}
+
 #endif /* CAT_THREAD_SAFE */

@@ -65,12 +65,24 @@ CAT_API cat_bool_t cat_thread_wait_is_parked(const cat_thread_wait_t *wait)
     return cat_atomic_int64_load(&((cat_thread_wait_t *) wait)->count) != 0;
 }
 
+struct cat_thread_wait_park_s {
+    cat_thread_wait_t *wait;
+    cat_thread_waiter_t waiter;
+    cat_time_timeout_t *timer;
+    /* the timeout fired */
+    cat_bool_t expired;
+};
+
 /* Take the first waiter out of the queue and mark it woken. The caller must hold
- * the lock. The node stays valid because its owner is still suspended. */
-static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait)
+ * the lock. Queue cross-thread targets before setting woken so the waiter cannot
+ * return and release its coroutine while the waker touches it */
+static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait, cat_bool_t *taken)
 {
     cat_thread_waiter_t *waiter;
+    cat_coroutine_t *coroutine;
+    cat_coroutine_t *current;
 
+    *taken = cat_false;
     if (cat_queue_empty(&wait->queue)) {
         return NULL;
     }
@@ -78,11 +90,19 @@ static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait)
     waiter = cat_queue_front_data(&wait->queue, cat_thread_waiter_t, node);
     cat_queue_remove(&waiter->node);
     waiter->linked = cat_false;
+    cat_atomic_int64_fetch_sub(&wait->count, 1);
 
-    /* Mark before the resume. The resumed waiter reads this mark. */
+    *taken = cat_true;
+    coroutine = waiter->coroutine;
+    current = cat_globals_available() ? cat_coroutine_get_current() : NULL;
+    if (current != NULL && coroutine->wakeup_target == current->wakeup_target) {
+        cat_atomic_bool_store(&waiter->woken, cat_true);
+        return coroutine;
+    }
+
+    cat_coroutine_wake(coroutine);
     cat_atomic_bool_store(&waiter->woken, cat_true);
-
-    return waiter->coroutine;
+    return NULL;
 }
 
 #define CAT_THREAD_WAIT_BATCH 32
@@ -90,32 +110,35 @@ static cat_coroutine_t *cat_thread_wait_take_first(cat_thread_wait_t *wait)
 static cat_bool_t cat_thread_wait_wake_n(cat_thread_wait_t *wait, cat_bool_t all)
 {
     cat_coroutine_t *woken[CAT_THREAD_WAIT_BATCH];
-    int count = 0;
+    int local_count = 0;
+    cat_bool_t any_taken = cat_false;
     int index;
 
     uv_mutex_lock(&wait->lock);
-    while (count < CAT_THREAD_WAIT_BATCH) {
-        cat_coroutine_t *coroutine = cat_thread_wait_take_first(wait);
+    while (local_count < CAT_THREAD_WAIT_BATCH) {
+        cat_bool_t taken;
+        cat_coroutine_t *coroutine = cat_thread_wait_take_first(wait, &taken);
 
-        if (coroutine == NULL) {
+        if (!taken) {
             break;
         }
-        woken[count++] = coroutine;
+        any_taken = cat_true;
+        if (coroutine != NULL) {
+            woken[local_count++] = coroutine;
+        }
         if (!all) {
             break;
         }
     }
     uv_mutex_unlock(&wait->lock);
 
-    if (count == 0) {
+    if (!any_taken) {
         return cat_false;
     }
 
-    cat_atomic_int64_fetch_sub(&wait->count, count);
-
-    /* Each resume runs the waiter, and the waiter takes this lock again. Resume
-     * only after the unlock. */
-    for (index = 0; index < count; index++) {
+    /* Each local resume runs the waiter, and the waiter takes this lock again.
+     * Resume local waiters only after the unlock */
+    for (index = 0; index < local_count; index++) {
         cat_coroutine_wake(woken[index]);
     }
 
@@ -138,12 +161,6 @@ CAT_API cat_bool_t cat_thread_wait_wake_all(cat_thread_wait_t *wait)
     return woken;
 }
 
-struct cat_thread_wait_park_s {
-    cat_thread_wait_t *wait;
-    cat_thread_waiter_t waiter;
-    cat_time_timeout_t *timer;
-};
-
 static void cat_thread_wait_timeout(cat_time_timeout_t *timer, cat_data_t *data)
 {
     struct cat_thread_wait_park_s *park = (struct cat_thread_wait_park_s *) data;
@@ -158,12 +175,13 @@ static void cat_thread_wait_timeout(cat_time_timeout_t *timer, cat_data_t *data)
         /* Nobody took this waiter, so the timeout is what ends its wait. */
         cat_queue_remove(&park->waiter.node);
         park->waiter.linked = cat_false;
+        cat_atomic_int64_fetch_sub(&park->wait->count, 1);
+        park->expired = cat_true;
         coroutine = park->waiter.coroutine;
     }
     uv_mutex_unlock(&park->wait->lock);
 
     if (coroutine != NULL) {
-        cat_atomic_int64_fetch_sub(&park->wait->count, 1);
         cat_coroutine_wake(coroutine);
     }
 }
@@ -174,6 +192,7 @@ static void cat_thread_wait_enqueue(struct cat_thread_wait_park_s *park, cat_cor
 {
     park->waiter.coroutine = coroutine;
     park->waiter.linked = cat_true;
+    park->expired = cat_false;
     cat_atomic_bool_store(&park->waiter.woken, cat_false);
     cat_queue_push_back(&park->wait->queue, &park->waiter.node);
     cat_atomic_int64_fetch_add(&park->wait->count, 1);
@@ -219,25 +238,25 @@ static cat_bool_t cat_thread_wait_suspend(struct cat_thread_wait_park_s *park, c
 {
     cat_bool_t woken;
 
+    /*
+     * A parked coroutine may be woken from another thread, and a loop with no
+     * other work would not poll for that wakeup. Holding the wakeup handle
+     * keeps the loop of this thread polling until the coroutine runs again,
+     * and park_end drops any queued wake left behind by a fast return or race
+     */
+    cat_coroutine_park_begin();
+
     /* a waker can take the waiter before this call, and yielding afterwards
      * would wait for a wakeup that already happened */
     if (cat_atomic_bool_load(&park->waiter.woken)) {
+        cat_coroutine_park_end();
         return cat_true;
     }
 
     park->timer = cat_time_timeout_init(cat_thread_wait_timeout, park,
                                         cat_thread_wait_normalize(timeout));
 
-    /*
-     * A parked coroutine may be woken from another thread, and a loop with no
-     * other work would not poll for that wakeup. Holding the wakeup handle
-     * keeps the loop of this thread polling until the coroutine runs again.
-     */
-    cat_coroutine_park_begin();
-
     (void) cat_coroutine_yield(NULL, NULL);
-
-    cat_coroutine_park_end();
 
     cat_time_timeout_close(park->timer);
 
@@ -255,9 +274,13 @@ static cat_bool_t cat_thread_wait_suspend(struct cat_thread_wait_park_s *park, c
             cat_queue_remove(&park->waiter.node);
             park->waiter.linked = cat_false;
             cat_atomic_int64_fetch_sub(&park->wait->count, 1);
+        } else {
+            woken = cat_atomic_bool_load(&park->waiter.woken);
         }
         uv_mutex_unlock(&park->wait->lock);
     }
+
+    cat_coroutine_park_end();
 
     return woken;
 }
@@ -286,7 +309,11 @@ CAT_API cat_bool_t cat_thread_wait_park(cat_thread_wait_t *wait, cat_timeout_t t
     uv_mutex_unlock(&wait->lock);
 
     if (!cat_thread_wait_suspend(&park, timeout)) {
-        cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        if (park.expired) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        } else {
+            cat_update_last_error(CAT_ECANCELED, "Waiting for the object has been canceled");
+        }
         return cat_false;
     }
 
@@ -346,7 +373,11 @@ static int cat_thread_wait_wait_for(cat_thread_wait_t *wait, cat_timeout_t timeo
     uv_mutex_unlock(&wait->lock);
 
     if (!cat_thread_wait_suspend(&park, timeout)) {
-        cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        if (park.expired) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the object");
+        } else {
+            cat_update_last_error(CAT_ECANCELED, "Waiting for the object has been canceled");
+        }
         return -1;
     }
 
@@ -457,16 +488,17 @@ static cat_bool_t cat_sem_try_take(const void *data)
  * and is resumed by the caller, outside the lock. */
 static cat_coroutine_t *cat_thread_wait_publish(cat_thread_wait_t *wait)
 {
-    return cat_thread_wait_take_first(wait);
+    cat_bool_t taken;
+
+    return cat_thread_wait_take_first(wait, &taken);
 }
 
-static void cat_thread_wait_resume(cat_thread_wait_t *wait, cat_coroutine_t *coroutine)
+static void cat_thread_wait_resume(cat_coroutine_t *coroutine)
 {
     if (coroutine == NULL) {
         return;
     }
 
-    cat_atomic_int64_fetch_sub(&wait->count, 1);
     cat_coroutine_wake(coroutine);
 }
 
@@ -522,7 +554,7 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
     uv_mutex_unlock(&mutex->wait.lock);
     uv_mutex_unlock(&cond->wait.lock);
 
-    cat_thread_wait_resume(&mutex->wait, waiting);
+    cat_thread_wait_resume(waiting);
 
     woken = cat_thread_wait_suspend(&park, timeout);
 
@@ -532,7 +564,11 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
     }
 
     if (!woken) {
-        cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the condition");
+        if (park.expired) {
+            cat_update_last_error(CAT_ETIMEDOUT, "Timed out waiting for the condition");
+        } else {
+            cat_update_last_error(CAT_ECANCELED, "Waiting for the condition has been canceled");
+        }
         return cat_false;
     }
 
@@ -703,7 +739,7 @@ CAT_API cat_bool_t cat_mutex_unlock(cat_mutex_t *mutex)
     coroutine = cat_thread_wait_publish(&mutex->wait);
     uv_mutex_unlock(&mutex->wait.lock);
 
-    cat_thread_wait_resume(&mutex->wait, coroutine);
+    cat_thread_wait_resume(coroutine);
 
     return cat_true;
 }
@@ -837,7 +873,7 @@ CAT_API void cat_sem_release(cat_sem_t *sem, size_t count)
     coroutine = cat_thread_wait_publish(&sem->wait);
     uv_mutex_unlock(&sem->wait.lock);
 
-    cat_thread_wait_resume(&sem->wait, coroutine);
+    cat_thread_wait_resume(coroutine);
 
     /* Each count serves one coroutine, so no waiter beyond the count leaves. */
     for (index = 1; index < count; index++) {

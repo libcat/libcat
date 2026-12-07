@@ -814,6 +814,27 @@ TEST(cat_coroutine, a_repeated_wake_is_queued_once)
     ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
     ASSERT_TRUE(woke);
 }
+
+/* Once a coroutine closes, a late cross-thread wake on caller-owned storage
+ * must not link the closed node into wakeup_queue before the caller frees it */
+TEST(cat_coroutine, late_cross_thread_wake_after_close_is_ignored)
+{
+    cat_coroutine_t *storage = static_cast<cat_coroutine_t *>(cat_malloc(sizeof(*storage)));
+    ASSERT_NE(storage, nullptr);
+
+    ASSERT_EQ(cat_coroutine_run(storage, [](cat_data_t *) -> cat_data_t * {
+        return nullptr;
+    }, nullptr), storage);
+
+    uv_thread_t waker;
+    ASSERT_EQ(uv_thread_create(&waker, [](void *data) {
+        cat_coroutine_wake(static_cast<cat_coroutine_t *>(data));
+    }, storage), 0);
+    ASSERT_EQ(uv_thread_join(&waker), 0);
+
+    cat_free(storage);
+    ASSERT_EQ(cat_time_delay(0), CAT_RET_OK);
+}
 #endif
 
 /* The jump wrapper of an embedder, which reads the finished resumer before the
