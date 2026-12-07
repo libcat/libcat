@@ -715,6 +715,24 @@ CAT_API cat_bool_t cat_mutex_unlock(cat_mutex_t *mutex)
      * cannot miss this release between its check and its wait. */
     uv_mutex_lock(&mutex->wait.lock);
 
+    /* A release by somebody else needs no compare and exchange to be caught: the
+     * holder is recorded on the take. A bare thread has no coroutine, so it is
+     * compared by thread. */
+    {
+        cat_bool_t owner;
+        if (mutex->wait_mode == CAT_SYNC_WAIT_BLOCK || !cat_globals_available()) {
+            owner = cat_atomic_uint64_load(&mutex->owner_thread) == (uint64_t) (uintptr_t) uv_thread_self();
+        } else {
+            owner = cat_atomic_uint64_load(&mutex->owner_coroutine) ==
+                (uint64_t) (uintptr_t) cat_coroutine_get_current();
+        }
+        if (unlikely(!owner)) {
+            uv_mutex_unlock(&mutex->wait.lock);
+            cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
+            return cat_false;
+        }
+    }
+
     /* A release with no holder is a mistake. Report it here, because the pthread
      * release accepts it and fails later at destroy. */
     if (unlikely(!cat_atomic_bool_compare_exchange_strong(&mutex->held, &held, cat_false))) {
