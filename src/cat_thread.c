@@ -149,6 +149,11 @@ static cat_bool_t cat_thread_register_root(cat_thread_t *thread)
         return cat_false;
     }
 
+    if (unlikely(!cat_globals_available())) {
+        cat_update_last_error(CAT_EMISUSE, "The thread has no runtime");
+        return cat_false;
+    }
+
     cat_thread_id_t current_id = uv_thread_self();
 
     if (CAT_THREAD_G(root) != NULL) {

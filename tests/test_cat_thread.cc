@@ -1640,5 +1640,24 @@ TEST(cat_thread, losing_os_thread_joiner_does_not_touch_thread_freed_by_winner)
     }
 }
 
+/* A thread without a runtime has no object to register, so the call is refused
+ * instead of reading the runtime of that thread */
+TEST(cat_thread, register_main_without_runtime_is_refused)
+{
+    struct result_s {
+        cat_bool_t ok;
+    } result = { cat_true };
+
+    uv_thread_t tid;
+    ASSERT_EQ(uv_thread_create(&tid, [](void *data) {
+        auto *r = static_cast<result_s *>(data);
+        cat_thread_t local = {};
+        r->ok = cat_thread_register_main(&local);
+    }, &result), 0);
+    ASSERT_EQ(uv_thread_join(&tid), 0);
+
+    ASSERT_FALSE(result.ok);
+}
+
 #endif /* CAT_THREAD_SAFE */
 
