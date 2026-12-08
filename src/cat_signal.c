@@ -115,9 +115,9 @@ CAT_API cat_bool_t cat_kill_ex(cat_pid_t pid, int signum)
         case 0:
             return cat_kill_check_running(pid);
         case CAT_SIGKILL:
-            return cat_kill_terminate(pid);
+            CAT_FALLTHROUGH;
         case CAT_SIGINT:
-            return cat_kill_send_console_event(pid, CTRL_C_EVENT);
+            return cat_kill_terminate(pid);
         case CAT_SIGBREAK:
             return cat_kill_send_console_event(pid, CTRL_BREAK_EVENT);
         default:

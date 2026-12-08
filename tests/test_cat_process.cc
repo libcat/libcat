@@ -586,7 +586,7 @@ static BOOL WINAPI ctrl_event_handler(DWORD type)
     return TRUE;
 }
 
-/* A console control event reaches the child group, and the child handles it. */
+/* A console break event reaches the child group, and the child handles it. */
 TEST(cat_process, kill_ex_sends_a_console_control_event)
 {
     if (cat_env_is_true("TEST_CAT_PROCESS_IS_CHILD", cat_false)) {
@@ -594,13 +594,13 @@ TEST(cat_process, kill_ex_sends_a_console_control_event)
             exit(1);
         }
         greeter();
-        for (int round = 0; round < 100; round++) {
+        for (int round = 0; round < 1000; round++) {
             if (InterlockedCompareExchange(&ctrl_event_received, 0, 0) != 0) {
                 exit(42);
             }
             cat_sys_sleep(10);
         }
-        exit(1);
+        exit(55);
     }
 
     if (GetConsoleWindow() == NULL) {
@@ -644,12 +644,50 @@ TEST(cat_process, kill_ex_sends_a_console_control_event)
 
     ASSERT_TRUE(wait_for_greetings(pipe_stderr));
 
-    ASSERT_TRUE(cat_process_kill(process, CAT_SIGINT));
+    ASSERT_TRUE(cat_process_kill(process, CAT_SIGBREAK));
     ASSERT_TRUE(cat_process_wait_ex(process, TEST_IO_TIMEOUT));
 
     cat_process_status_t status = cat_process_get_status(process);
     ASSERT_TRUE(status.exited);
     ASSERT_EQ(status.exit_code, 42);
+}
+
+/* A Ctrl+C event can not be limited to a process group, so SIGINT terminates. */
+TEST(cat_process, kill_ex_sigint_terminates_the_child)
+{
+    if (cat_env_is_true("TEST_CAT_PROCESS_SLEEPING_CHILD", cat_false)) {
+        cat_sys_sleep(10000);
+        exit(55);
+    }
+
+    const cat_const_string_t *exepath;
+    ASSERT_NE(exepath = cat_exepath(), nullptr);
+
+    const char *args[] = {
+        exepath->data,
+        "--gtest_filter=cat_process.kill_ex_sigint_terminates_the_child",
+        NULL,
+    };
+    const char *env[] = { "TEST_CAT_PROCESS_SLEEPING_CHILD=1", NULL };
+
+    cat_process_options_t options = { nullptr };
+    options.file = args[0];
+    options.args = args;
+    options.env = env;
+    options.flags = CAT_PROCESS_FLAG_WINDOWS_NEW_PROCESS_GROUP;
+
+    cat_process_t *process;
+    ASSERT_NE(process = cat_process_run(&options), nullptr);
+    DEFER(cat_process_close(process));
+
+    ASSERT_TRUE(cat_process_kill(process, CAT_SIGINT));
+    ASSERT_TRUE(cat_process_wait_ex(process, TEST_IO_TIMEOUT));
+
+    cat_process_status_t status = cat_process_get_status(process);
+    ASSERT_TRUE(status.exited);
+    ASSERT_TRUE(status.signaled);
+    ASSERT_EQ(status.term_signal, CAT_SIGINT);
+    ASSERT_EQ(status.exit_code, -1);
 }
 
 /* Windows does not map SIGTERM, by design. */

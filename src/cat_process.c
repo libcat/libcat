@@ -324,11 +324,11 @@ CAT_API cat_bool_t cat_process_kill(cat_process_t *process, int signum)
     int error;
 
 #ifdef CAT_OS_WIN
-    if (signum != CAT_SIGKILL) {
-        /* A console control event goes to the process group by its id, and the
-         * uv handle path only terminates the process. A kill goes through uv,
-         * because uv records the signal on the handle and the status reports
-         * it. */
+    if (signum != CAT_SIGKILL && signum != CAT_SIGINT) {
+        /* A console break event goes to the process group by its id, and signal
+         * zero checks liveness without clearing exit_signal on the handle.
+         * SIGKILL and SIGINT go through uv_process_kill() so libuv terminates
+         * the owned process handle and records term_signal */
         return cat_kill_ex(process->u.process.pid, signum);
     }
 #endif
