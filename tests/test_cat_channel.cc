@@ -760,6 +760,37 @@ TEST(cat_channel_select, pop_after_closed)
     }
 }
 
+/* One select asks for both directions of the same unbuffered channel. The peer
+ * push pairs with the pop request, and the push request must not transfer on
+ * top of the pair when the select returns */
+TEST(cat_channel_select, the_same_channel_in_both_directions)
+{
+    cat_channel_t channel;
+    cat_channel_select_response_t *response = nullptr;
+    cat_bool_t value = cat_false;
+
+    ASSERT_NE(cat_channel_create(&channel, 0, sizeof(cat_bool_t), nullptr), nullptr);
+    DEFER(cat_channel_cleanup(&channel));
+
+    cat_channel_select_request_t requests[] = {
+        { &channel, { &value }, CAT_CHANNEL_SELECT_EVENT_PUSH, cat_false },
+        { &channel, { &value }, CAT_CHANNEL_SELECT_EVENT_POP, cat_false },
+    };
+
+    co([&] {
+        response = cat_channel_select(requests, CAT_ARRAY_SIZE(requests), TEST_IO_TIMEOUT);
+    });
+
+    cat_bool_t data = cat_true;
+    ASSERT_TRUE(cat_channel_push(&channel, &data, TEST_IO_TIMEOUT));
+
+    ASSERT_NE(response, nullptr);
+    ASSERT_FALSE(response->error);
+    ASSERT_EQ(response->channel, &channel);
+    ASSERT_EQ(response->opcode, CAT_CHANNEL_SELECT_EVENT_POP);
+    ASSERT_TRUE(value);
+}
+
 /* }}} channel select test */
 
 namespace {

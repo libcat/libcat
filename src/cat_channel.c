@@ -61,9 +61,30 @@ static cat_always_inline cat_bool_t cat_channel__is_unbuffered(const cat_channel
     return channel->capacity == 0;
 }
 
+static cat_always_inline cat_bool_t cat_channel_waiter_is_dummy(const cat_coroutine_t *coroutine)
+{
+    return coroutine->id == CAT_COROUTINE_MAX_ID;
+}
+
 static cat_always_inline cat_bool_t cat_channel__has_producers(const cat_channel_t *channel)
 {
     return !cat_queue_empty(&channel->producers);
+}
+
+/* A select queues a dummy waiter, which is not a transfer that still waits */
+static cat_always_inline cat_bool_t cat_channel__has_real_waiter(const cat_queue_t *queue)
+{
+    cat_queue_t *node;
+
+    for (node = cat_queue_next(queue); node != queue; node = cat_queue_next(node)) {
+        const cat_coroutine_t *coroutine = cat_queue_data(node, cat_coroutine_t, waiter.node);
+
+        if (!cat_channel_waiter_is_dummy(coroutine)) {
+            return cat_true;
+        }
+    }
+
+    return cat_false;
 }
 
 static cat_always_inline cat_bool_t cat_channel__has_consumers(const cat_channel_t *channel)
@@ -102,11 +123,6 @@ static cat_always_inline cat_bool_t cat_channel__is_writable(const cat_channel_t
            /* unbuffered */
            cat_channel__has_consumers(channel)
     );
-}
-
-static cat_always_inline cat_bool_t cat_channel_waiter_is_dummy(const cat_coroutine_t *coroutine)
-{
-    return coroutine->id == CAT_COROUTINE_MAX_ID;
 }
 
 static cat_always_inline void cat_channel_resume_waiter(cat_coroutine_t *coroutine, const char *name)
@@ -220,7 +236,7 @@ static cat_bool_t cat_channel_unbuffered_push(cat_channel_t *channel, const cat_
         /* push data and continue to run */
         cat_channel_unbuffered_push_data(channel, data);
     } else {
-        CAT_ASSERT(!cat_channel__has_producers(channel));
+        CAT_ASSERT(!cat_channel__has_real_waiter(&channel->producers));
         /* notify the consumer to consume the data
          * after it yield and go back to here, data has been consumed */
         cat_channel_unbuffered_notify_consumer(channel, data);
@@ -247,7 +263,7 @@ static cat_bool_t cat_channel_unbuffered_pop(cat_channel_t *channel, cat_data_t 
         /* pop data and continue to run */
         cat_channel_unbuffered_pop_data(channel, data);
     } else {
-        CAT_ASSERT(!cat_channel__has_consumers(channel));
+        CAT_ASSERT(!cat_channel__has_real_waiter(&channel->consumers));
         /* notify the producer to produce the data,
          * when it yield and go back to here, data is ready */
         cat_channel_unbuffered_notify_producer(channel, data);
