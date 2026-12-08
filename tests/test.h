@@ -32,6 +32,11 @@
 
 #include "cat_api.h"
 
+#ifndef CAT_OS_WIN
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
+
 #ifdef CAT_SSL
 #include <openssl/ssl.h>
 #include <openssl/err.h>
