@@ -41,12 +41,12 @@ CAT_API CURLcode cat_curl_easy_perform_ex(CURL *ch, CURLM *multi);
 
 CAT_API CURLM *cat_curl_multi_init(void);
 /*
- * multi must come from cat_curl_multi_init() and must not be null.
+ * multi must come from cat_curl_multi_init().
  *
- * The handle is released here, so a second call with the same pointer is a use
- * after free inside libcurl and can not be detected by this library. The caller
- * ensures one cleanup per handle, and only while no other coroutine uses it:
- * the multi context tree is not synchronized.
+ * Unregistered handles report CURLM_BAD_HANDLE with CAT_EMISUSE without calling
+ * libcurl. The caller must still clean up each handle once while no other
+ * coroutine uses it, because a later cat_curl_multi_init() can reuse the freed
+ * address and the multi context tree is not synchronized.
  */
 CAT_API CURLMcode cat_curl_multi_cleanup(CURLM *multi);
 CAT_API CURLMcode cat_curl_multi_perform(CURLM *multi, int *running_handles);

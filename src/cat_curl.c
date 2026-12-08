@@ -415,11 +415,11 @@ static void cat_curl_multi_context_close(cat_curl_multi_context_t *context)
 
 static void cat_curl_multi_close_context(CURLM *multi)
 {
-    cat_curl_multi_context_t *context;
+    cat_curl_multi_context_t *context = cat_curl_multi_get_context(multi);
 
-    context = cat_curl_multi_get_context(multi);
-    CAT_ASSERT(context != NULL);
-    cat_curl_multi_context_close(context);
+    if (context != NULL) {
+        cat_curl_multi_context_close(context);
+    }
 }
 
 static cat_curl_multi_context_t *cat_curl_multi_create_context(CURLM *multi)
@@ -492,7 +492,11 @@ static CURLMcode cat_curl_multi_wait_impl(
 {
     CAT_ASSERT(running_handles != NULL);
     cat_curl_multi_context_t *context = cat_curl_multi_get_context(multi);
-    CAT_ASSERT(context != NULL);
+    if (unlikely(context == NULL)) {
+        /* the multi was cleaned up while a waiter still held it */
+        cat_update_last_error(CAT_EMISUSE, "The curl multi has no context");
+        return CURLM_BAD_HANDLE;
+    }
     CURLMcode mcode;
     cat_timeout_t remaining = timeout_ms;
     cat_ret_t ret;
@@ -706,9 +710,14 @@ CAT_API CURLMcode cat_curl_multi_cleanup(CURLM *multi)
 {
     CURLMcode mcode;
 
+    /* Check our context tree before libcurl touches the handle pointer. Close
+     * the context after curl_multi_cleanup so callbacks during cleanup still
+     * see it. */
+    if (unlikely(cat_curl_multi_get_context(multi) == NULL)) {
+        cat_update_last_error(CAT_EMISUSE, "The curl multi has no context");
+        return CURLM_BAD_HANDLE;
+    }
     mcode = curl_multi_cleanup(multi);
-    /* we do not know whether libcurl would do something during cleanup,
-     * so we close the context later */
     cat_curl_multi_close_context(multi);
 
     CAT_LOG_DEBUG(CURL, "curl_multi_cleanup(multi: %p) = %d (%s)", multi, mcode, curl_multi_strerror(mcode));

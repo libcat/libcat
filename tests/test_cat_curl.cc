@@ -19,6 +19,12 @@
 #include "test.h"
 #ifdef CAT_CURL
 
+#ifdef CAT_OS_UNIX_LIKE
+#include <sys/mman.h>
+# if !defined(MAP_ANONYMOUS) && defined(MAP_ANON)
+#  define MAP_ANONYMOUS MAP_ANON
+# endif
+#endif
 #include <vector>
 
 static size_t cat_test_curl_write_function(const char *ptr, size_t length, size_t n, cat_buffer_t *buffer)
@@ -934,6 +940,38 @@ TEST(cat_curl, socket_callback_rejects_an_unpollable_socket)
     watcher_open = false;
     ASSERT_TRUE(cat_time_delay(1));
     ASSERT_NE(code, CURLE_OK);
+}
+
+/* Cleanup checks the context tree before calling libcurl, so an unregistered or
+ * already-freed handle pointer is never dereferenced. */
+TEST(cat_curl, multi_cleanup_without_context_does_not_touch_handle)
+{
+#ifdef CAT_OS_WIN
+    size_t page_size = cat_getpagesize();
+    void *unreadable = VirtualAlloc(nullptr, page_size, MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    ASSERT_NE(unreadable, nullptr);
+    DEFER(VirtualFree(unreadable, 0, MEM_RELEASE));
+#else
+    size_t page_size = cat_getpagesize();
+    void *unreadable = mmap(nullptr, page_size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(unreadable, MAP_FAILED);
+    DEFER(munmap(unreadable, page_size));
+#endif
+
+    ASSERT_EQ(cat_curl_multi_cleanup(static_cast<CURLM *>(unreadable)), CURLM_BAD_HANDLE);
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+}
+
+/* The context goes away with the first cleanup, so a second one reports the
+ * missing context instead of aborting. */
+TEST(cat_curl, multi_cleanup_twice_reports_a_missing_context)
+{
+    CURLM *multi = cat_curl_multi_init();
+    ASSERT_NE(multi, nullptr);
+
+    ASSERT_EQ(cat_curl_multi_cleanup(multi), CURLM_OK);
+    ASSERT_EQ(cat_curl_multi_cleanup(multi), CURLM_BAD_HANDLE);
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
 }
 
 #endif
