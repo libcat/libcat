@@ -503,7 +503,7 @@ CAT_API cat_bool_t cat_buffer_append_vprintf(cat_buffer_t *buffer, const char *f
                   format, args) != n)) {
         return cat_false;
     }
-    buffer->length += length;
+    cat_buffer__update(buffer, buffer->length + length);
 
     return cat_true;
 }
@@ -523,7 +523,9 @@ CAT_API cat_bool_t cat_buffer_zero_terminate(cat_buffer_t *buffer)
     if (unlikely(!ret)) {
         return cat_false;
     }
-    buffer->length--;
+    /* the terminator is not part of the value, and the allocator sees the real
+     * length */
+    cat_buffer__update(buffer, buffer->length - 1);
     return cat_true;
 }
 

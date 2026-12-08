@@ -779,6 +779,14 @@ TEST(cat_buffer, allocator_receives_length_updates)
     ASSERT_EQ(updates, 3);
     ASSERT_EQ(updated_length, 0);
     ASSERT_EQ(updated_value, buffer.value);
+
+    /* the printf and the terminator report the length too */
+    ASSERT_TRUE(cat_buffer_append_printf(&buffer, "%s", "xy"));
+    ASSERT_EQ(updates, 4);
+    ASSERT_EQ(updated_length, buffer.length);
+
+    ASSERT_TRUE(cat_buffer_zero_terminate(&buffer));
+    ASSERT_EQ(updated_length, buffer.length);
 }
 
 /* snprintf reports the length the value needs, not the length it wrote. The
