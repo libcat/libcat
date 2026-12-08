@@ -2795,8 +2795,13 @@ static void cat_fs_flock_shutdown(cat_data_t *ptr)
 {
     cat_fs_flock_data_t *data = (cat_fs_flock_data_t *) ptr;
 
-    while (!cat_atomic_bool_load(&data->started)) {
-        cat_sys_usleep(1000);
+    if (!cat_atomic_bool_load(&data->started)) {
+        /* the work callback never ran, so there is no thread to join. Close the
+         * handle if the failed wait left it open; a close that is already in
+         * flight is refused and frees the data through its callback */
+        data->shutdown_task = NULL;
+        cat_async_close(&data->async, cat_fs_flock_data_cleanup);
+        return;
     }
     if (!cat_atomic_bool_load(&data->done)) {
         // try to kill thread as much as possible
