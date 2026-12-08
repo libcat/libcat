@@ -1119,12 +1119,26 @@ static cat_always_inline void cat_socket_internal_on_manual_open(cat_socket_inte
     if (type & CAT_SOCKET_TYPE_FLAG_STREAM) {
         do {
             if ((type & CAT_SOCKET_TYPE_PIPE) == CAT_SOCKET_TYPE_PIPE) {
+#ifdef CAT_OS_WIN
                 unsigned int flags = socket_i->u.handle.flags & (UV_HANDLE_READABLE | UV_HANDLE_WRITABLE);
                 if (flags != 0 && flags != (UV_HANDLE_READABLE | UV_HANDLE_WRITABLE)) {
                     // pipe2() pipe
                     is_established = cat_true;
                     break;
                 }
+#else
+                /* A plain pipe has no peer name. The fd mode can not tell it
+                 * apart from a socket pair: some systems report O_RDWR for both
+                 * ends of a pipe. A socket answers this option, a pipe does not */
+                int type_option;
+                cat_socklen_t option_len = sizeof(type_option);
+                if (getsockopt(cat_socket_internal_get_fd_fast(socket_i), SOL_SOCKET, SO_TYPE,
+                        &type_option, &option_len) != 0) {
+                    // pipe2() pipe
+                    is_established = cat_true;
+                    break;
+                }
+#endif
             }
             is_established = cat_socket_internal_getname_fast(socket_i, cat_true, NULL) != NULL;
         } while (0);
