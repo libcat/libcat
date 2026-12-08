@@ -207,3 +207,33 @@ TEST(cat_watchdog, thread_limit_failure_and_restart)
     ASSERT_FALSE(cat_watchdog_is_running());
 }
 #endif
+
+#ifndef CAT_OS_WIN
+/* The atfork child handler runs on a thread that never took a runtime. */
+TEST(cat_watchdog, fork_in_a_thread_without_a_runtime_does_not_segfault)
+{
+    struct result_s {
+        int status;
+    } result = { -1 };
+
+    uv_thread_t tid;
+    ASSERT_EQ(uv_thread_create(&tid, [](void *data) {
+        auto *r = static_cast<result_s *>(data);
+        pid_t pid = fork();
+
+        if (pid == 0) {
+            _exit(0);
+        }
+        if (pid > 0) {
+            int status = 0;
+
+            if (waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0) {
+                r->status = 0;
+            }
+        }
+    }, &result), 0);
+    ASSERT_EQ(uv_thread_join(&tid), 0);
+
+    ASSERT_EQ(result.status, 0);
+}
+#endif
