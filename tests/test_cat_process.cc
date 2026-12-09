@@ -20,13 +20,20 @@
 
 TEST(cat_process, echo)
 {
-    SKIP_IF(!file_exists("/bin/echo"));
+#ifdef CAT_OS_WIN
+    const char *args[] = { "cmd.exe", "/c", "echo", "Hello libcat", NULL };
+#else
+    const char *args[] = { "/bin/echo", "Hello libcat", NULL };
+    if (!file_exists(args[0])) {
+        args[0] = "/usr/bin/echo";
+    }
+    SKIP_IF(!file_exists(args[0]));
+#endif
     cat_process_t *process;
     cat_process_options_t options = { nullptr };
-    const char *args[] = { "/bin/echo", "Hello libcat", NULL };
     cat_process_stdio_container_t stdio[3] = { { 0 } };
 
-    options.file = "/bin/echo";
+    options.file = args[0];
     options.args = args;
 
     stdio[0].flags = CAT_PROCESS_STDIO_FLAG_IGNORE;
