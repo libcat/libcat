@@ -28,7 +28,6 @@
 
 #ifdef CAT_OS_UNIX_LIKE
 #include <sys/types.h>
-#include <sys/ptrace.h>
 #endif
 
 #include <list>
