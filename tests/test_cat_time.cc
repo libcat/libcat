@@ -228,6 +228,14 @@ TEST(cat_time, tv2to)
     ASSERT_EQ(cat_time_tv2to(&tv), 1000);
     tv.tv_usec = 1000;
     ASSERT_EQ(cat_time_tv2to(&tv), 1001);
+    if (sizeof(tv.tv_sec) >= sizeof(int64_t)) {
+        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(INT64_MAX / 1000 + 1);
+        tv.tv_usec = 0;
+        ASSERT_EQ(cat_time_tv2to(&tv), INT64_MAX);
+        tv.tv_sec = static_cast<decltype(tv.tv_sec)>(INT64_MIN);
+        tv.tv_usec = 0;
+        ASSERT_EQ(cat_time_tv2to(&tv), CAT_TIMEOUT_FOREVER);
+    }
 }
 
 TEST(cat_time, blocking)

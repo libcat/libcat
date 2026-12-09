@@ -430,7 +430,7 @@ CAT_API unsigned int cat_time_sleep(unsigned int seconds)
 {
     CAT_LOG_DEBUG(TIME, "time_sleep(%u) = " CAT_LOG_UNFINISHED_STR, seconds);
 
-    unsigned int ret = (unsigned int) cat_time_msleep_impl((cat_msec_t) (seconds * 1000), CAT_TIME_FLAG_NONE) / 1000;
+    unsigned int ret = (unsigned int) cat_time_msleep_impl(((cat_msec_t) seconds) * 1000, CAT_TIME_FLAG_NONE) / 1000;
 
     CAT_LOG_DEBUG(TIME, "time_sleep(%u) = %u" CAT_LOG_STRERRNO_FMT, seconds, ret,
         CAT_LOG_STRERRNO_C(ret == 0, cat_get_last_error_code()));
@@ -504,9 +504,18 @@ CAT_API cat_timeout_t cat_time_tv2to(const struct timeval *tv)
     if (tv == NULL) {
         timeout = CAT_TIMEOUT_FOREVER;
     } else {
-        timeout = (tv->tv_sec * 1000) + (tv->tv_usec / 1000);
-        if (unlikely(timeout < 0)) {
+        int64_t sec = (int64_t) tv->tv_sec;
+        int64_t usec_ms = (int64_t) tv->tv_usec / 1000;
+        int64_t max_sec = usec_ms >= 0 ? (INT64_MAX - usec_ms) / 1000 : INT64_MAX / 1000;
+        int64_t min_sec = usec_ms <= 0 ? (INT64_MIN - usec_ms) / 1000 : INT64_MIN / 1000;
+
+        if (unlikely(sec > max_sec)) {
+            timeout = INT64_MAX;
+        } else if (unlikely(sec < min_sec)) {
             timeout = CAT_TIMEOUT_FOREVER;
+        } else {
+            int64_t msec = sec * 1000 + usec_ms;
+            timeout = unlikely(msec < 0) ? CAT_TIMEOUT_FOREVER : (cat_timeout_t) msec;
         }
     }
 
