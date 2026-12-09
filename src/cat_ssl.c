@@ -215,8 +215,7 @@ CAT_API cat_ssl_context_t *cat_ssl_context_create(cat_ssl_method_t method, cat_s
 #ifdef SSL_MODE_NO_AUTO_CHAIN
     SSL_CTX_set_mode(ctx, SSL_MODE_NO_AUTO_CHAIN);
 #endif
-    /* set read_ahead/info_callback */
-    SSL_CTX_set_read_ahead(ctx, 1);
+    /* set info_callback */
     SSL_CTX_set_info_callback(ctx, cat_ssl_info_callback);
 
     /* init extra info */

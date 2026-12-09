@@ -1875,4 +1875,75 @@ TEST(cat_ssl, a_synchronously_failed_try_write_does_not_livelock_eagain)
 
 #endif
 
+TEST(cat_ssl, multi_record_data_remains_visible_to_has_buffered_data)
+{
+    X509KeyCertPairConfig config = {
+        {"keyType", "RSA2048"},
+        {"C", "CN"},
+        {"O", "Test"},
+        {"CN", "localhost"},
+        {"notBeforeOffsetSeconds", 0},
+        {"notAfterOffsetSeconds", 30 * 86400},
+        {"keyUsage", "critical,digitalSignature,keyEncipherment"},
+        {"extKeyUsage", "critical,serverAuth"},
+        {"basicConstraints", "critical,CA:FALSE"},
+        {"subjectAltName", "DNS:localhost,IP:127.0.0.1"},
+    };
+    auto pair = X509KeyCertPair::create(config);
+    ASSERT_NE(pair, nullptr);
+    auto paths = pair->exportPEMs();
+
+    cat_socket_t server, client, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(cat_socket_close(&client));
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_sock_port(&server)));
+
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(cat_socket_close(&connection));
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    cat_socket_crypto_options_t server_options, client_options;
+    cat_socket_crypto_options_init(&server_options, cat_false);
+    server_options.certificate = paths.cert;
+    server_options.certificate_key = paths.key;
+    cat_socket_crypto_options_init(&client_options, cat_true);
+    client_options.allow_self_signed = cat_true;
+    client_options.peer_name = "localhost";
+
+    wait_group wg;
+    cat_bool_t server_ready = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        server_ready = cat_socket_enable_crypto(&connection, &server_options);
+    });
+    ASSERT_TRUE(cat_socket_enable_crypto(&client, &client_options));
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(server_ready);
+
+    std::string first_record(8192, 'a');
+    std::string second_record(100, 'b');
+    ASSERT_TRUE(cat_socket_send(&connection, first_record.data(), first_record.size()));
+    ASSERT_TRUE(cat_socket_send(&connection, second_record.data(), second_record.size()));
+    ASSERT_EQ(cat_time_delay(20), CAT_RET_OK);
+
+    std::string out_first(first_record.size(), '\0');
+    ASSERT_EQ(cat_socket_read(&client, out_first.data(), out_first.size()),
+        (ssize_t) out_first.size());
+    ASSERT_EQ(out_first, first_record);
+    ASSERT_TRUE(cat_socket_has_buffered_data(&client));
+
+    std::string out_second(second_record.size(), '\0');
+    ASSERT_EQ(cat_socket_read(&client, out_second.data(), out_second.size()),
+        (ssize_t) out_second.size());
+    ASSERT_EQ(out_second, second_record);
+    ASSERT_FALSE(cat_socket_has_buffered_data(&client));
+}
+
 #endif
