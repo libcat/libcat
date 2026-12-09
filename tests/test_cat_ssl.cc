@@ -1565,6 +1565,314 @@ TEST(cat_ssl, default_trust_rejection_sets_cert_error)
     EXPECT_NE(client.failed_peer_certificate, nullptr);
 }
 
+/* A failed encrypted write must not leave its queued bytes in the write buffer,
+ * or every later try_write waits for a write that never completes. */
+TEST(cat_ssl, a_failed_try_write_does_not_livelock_eagain)
+{
+    cat_socket_t *clientSocket, *serverSocket;
+    cat_socket_t connSocket;
+#ifdef SIGPIPE
+    /* a write to a closed peer raises SIGPIPE, and its default action ends the
+     * process before the write error is returned */
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+    DEFER(signal(SIGPIPE, old_sigpipe));
+#endif
+
+    X509KeyCertPairConfig serverConfig = {
+        {"issuer", publicCAPair},
+        {"keyType", "RSA2048"},
+        {"C", "CN"},
+        {"O", "Test"},
+        {"CN", "localhost"},
+        {"notBeforeOffsetSeconds", 0},
+        {"notAfterOffsetSeconds", 30 * 86400 /* 30 days */},
+        {"keyUsage", "critical,digitalSignature"},
+        {"extKeyUsage", "critical,serverAuth"},
+        {"basicConstraints", "critical,CA:FALSE"},
+        {"subjectAltName", "DNS:localhost,IP:127.0.0.1"},
+    };
+    auto serverPair = X509KeyCertPair::create(serverConfig);
+
+    test_load_cert_t certs = {
+        .caCert = strdup(publicCAPair->certPEMString().c_str()),
+        .caKey = strdup(publicCAPair->privKeyPEMString().c_str()),
+        .severCert = strdup(serverPair->certPEMString().c_str()),
+        .severKey = strdup(serverPair->privKeyPEMString().c_str()),
+        .clientCert = nullptr,
+        .clientKey = nullptr
+    };
+    DEFER([certs] {
+        free((void *)certs.caCert);
+        free((void *)certs.caKey);
+        free((void *)certs.severCert);
+        free((void *)certs.severKey);
+    }());
+
+#ifdef CAT_OS_WIN
+    /* Windows loopback TCP accepts arbitrary writes immediately, whereas named
+     * pipes always return UV_EAGAIN from uv_try_write() and queue via uv_write(). */
+    std::string pipe_path = string_format(TEST_PIPE_PATH_FMT, get_random_bytes(8).c_str());
+    serverSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_PIPE);
+    ASSERT_NE(serverSocket, nullptr);
+    DEFER(cat_socket_close(serverSocket));
+    ASSERT_TRUE(cat_socket_bind_to(serverSocket, pipe_path.data(), pipe_path.size(), 0));
+#else
+    serverSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_TCP);
+    ASSERT_NE(serverSocket, nullptr);
+    DEFER(cat_socket_close(serverSocket));
+    ASSERT_TRUE(cat_socket_bind_to(serverSocket, CAT_STRL(TEST_LISTEN_IPV4), 0));
+#endif
+    ASSERT_TRUE(cat_socket_listen(serverSocket, TEST_SERVER_BACKLOG));
+
+    ASSERT_EQ(cat_socket_create(&connSocket, cat_socket_get_simple_type(serverSocket)), &connSocket);
+    DEFER(cat_socket_close(&connSocket));
+
+    wait_group server_wg;
+    bool server_ready = false;
+    cat_bool_t client_queued = cat_false;
+    bool server_closed = false;
+    co([&] {
+        server_wg++;
+        DEFER(server_wg--);
+        ASSERT_TRUE(cat_socket_accept(serverSocket, &connSocket));
+#ifndef CAT_OS_WIN
+        /* a small window keeps the client's write from draining at once */
+        ASSERT_GT(cat_socket_set_recv_buffer_size(&connSocket, 4 << 10), 0);
+#endif
+        cat_socket_crypto_options_t options;
+        cat_socket_crypto_options_init(&options, false);
+        options.context = (void *) &certs;
+        options.load_certificate = load_cert_test_callback;
+        ASSERT_TRUE(cat_socket_enable_crypto(&connSocket, &options));
+        server_ready = true;
+        for (int round = 0; round < 1000 && !client_queued; round++) {
+            ASSERT_TRUE(cat_time_delay(1));
+        }
+        ASSERT_TRUE(client_queued);
+        ASSERT_TRUE(cat_socket_close(&connSocket));
+        server_closed = true;
+    });
+    DEFER(client_queued = cat_true; server_wg(TEST_IO_TIMEOUT));
+
+#ifdef CAT_OS_WIN
+    clientSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_PIPE);
+    ASSERT_NE(clientSocket, nullptr);
+    DEFER(cat_socket_close(clientSocket));
+    ASSERT_TRUE(cat_socket_connect_to(clientSocket, pipe_path.data(), pipe_path.size(), 0));
+#else
+    clientSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_TCP);
+    ASSERT_NE(clientSocket, nullptr);
+    DEFER(cat_socket_close(clientSocket));
+    ASSERT_TRUE(cat_socket_connect_to(clientSocket, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_port(serverSocket, false)));
+#endif
+    cat_socket_crypto_options_t options;
+    cat_socket_crypto_options_init(&options, true);
+    options.ca_file = ".";
+    options.context = (void *) &certs;
+    options.load_ca = load_ca_test_callback;
+    options.peer_name = "localhost";
+    ASSERT_TRUE(cat_socket_enable_crypto(clientSocket, &options));
+
+    for (int round = 0; round < 1000 && !server_ready; round++) {
+        ASSERT_TRUE(cat_time_delay(1));
+    }
+    ASSERT_TRUE(server_ready);
+
+#ifndef CAT_OS_WIN
+    /* a small transport buffer keeps most of the write queued */
+    ASSERT_GT(cat_socket_set_send_buffer_size(clientSocket, 8 << 10), 0);
+#endif
+    std::string payload(4 << 20, 'x');
+    cat_socket_write_vector_t vec = cat_socket_write_vector_init(payload.data(), payload.size());
+    ASSERT_EQ(cat_socket_try_write(clientSocket, &vec, 1), (ssize_t) payload.size());
+    /* try_write reports a queued write with EAGAIN itself */
+    ASSERT_EQ(cat_socket_try_write(clientSocket, &vec, 1), (ssize_t) CAT_EAGAIN);
+    client_queued = cat_true;
+
+    for (int round = 0; round < 1000 && !server_closed; round++) {
+        ASSERT_TRUE(cat_time_delay(1));
+    }
+    ASSERT_TRUE(server_closed);
+
+    bool reported = false;
+    for (int round = 0; round < 2000; round++) {
+        ssize_t ret = cat_socket_try_write(clientSocket, &vec, 1);
+        if (ret < 0 && ret != (ssize_t) CAT_EAGAIN) {
+            reported = true;
+            break;
+        }
+        ASSERT_TRUE(cat_time_delay(1));
+    }
+    ASSERT_TRUE(reported) << "try_write kept reporting CAT_EAGAIN";
+}
+
+/* When libuv has queued stream bytes (for example from a non-blocking TLS
+ * control write) and the handle loses UV_HANDLE_WRITABLE before that queue
+ * drains, uv_try_write() reports EAGAIN while uv_write() fails synchronously
+ * with EPIPE. That synchronous failure must clear ssl->write_buffer so later
+ * try_write calls do not get stuck on EAGAIN. */
+TEST(cat_ssl, a_synchronously_failed_try_write_does_not_livelock_eagain)
+{
+    cat_socket_t *clientSocket, *serverSocket;
+    cat_socket_t connSocket;
+#ifdef SIGPIPE
+    void (*old_sigpipe)(int) = signal(SIGPIPE, SIG_IGN);
+    DEFER(signal(SIGPIPE, old_sigpipe));
+#endif
+
+    X509KeyCertPairConfig serverConfig = {
+        {"issuer", publicCAPair},
+        {"keyType", "RSA2048"},
+        {"C", "CN"},
+        {"O", "Test"},
+        {"CN", "localhost"},
+        {"notBeforeOffsetSeconds", 0},
+        {"notAfterOffsetSeconds", 30 * 86400},
+        {"keyUsage", "critical,digitalSignature"},
+        {"extKeyUsage", "critical,serverAuth"},
+        {"basicConstraints", "critical,CA:FALSE"},
+        {"subjectAltName", "DNS:localhost,IP:127.0.0.1"},
+    };
+    auto serverPair = X509KeyCertPair::create(serverConfig);
+
+    test_load_cert_t certs = {
+        .caCert = strdup(publicCAPair->certPEMString().c_str()),
+        .caKey = strdup(publicCAPair->privKeyPEMString().c_str()),
+        .severCert = strdup(serverPair->certPEMString().c_str()),
+        .severKey = strdup(serverPair->privKeyPEMString().c_str()),
+        .clientCert = nullptr,
+        .clientKey = nullptr
+    };
+    DEFER([certs] {
+        free((void *) certs.caCert);
+        free((void *) certs.caKey);
+        free((void *) certs.severCert);
+        free((void *) certs.severKey);
+    }());
+
+#ifdef CAT_OS_WIN
+    std::string pipe_path = string_format(TEST_PIPE_PATH_FMT, get_random_bytes(8).c_str());
+    serverSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_PIPE);
+    ASSERT_NE(serverSocket, nullptr);
+    DEFER(cat_socket_close(serverSocket));
+    ASSERT_TRUE(cat_socket_bind_to(serverSocket, pipe_path.data(), pipe_path.size(), 0));
+#else
+    serverSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_TCP);
+    ASSERT_NE(serverSocket, nullptr);
+    DEFER(cat_socket_close(serverSocket));
+    ASSERT_TRUE(cat_socket_bind_to(serverSocket, CAT_STRL(TEST_LISTEN_IPV4), 0));
+#endif
+    ASSERT_TRUE(cat_socket_listen(serverSocket, TEST_SERVER_BACKLOG));
+
+    ASSERT_EQ(cat_socket_create(&connSocket, cat_socket_get_simple_type(serverSocket)), &connSocket);
+    DEFER(cat_socket_close(&connSocket));
+
+    wait_group server_wg;
+    cat_bool_t server_ready = cat_false;
+    cat_bool_t test_done = cat_false;
+#ifdef CAT_OS_WIN
+    cat_bool_t close_peer = cat_false;
+    cat_bool_t peer_closed = cat_false;
+#endif
+    co([&] {
+        server_wg++;
+        DEFER(server_wg--);
+        ASSERT_TRUE(cat_socket_accept(serverSocket, &connSocket));
+#ifndef CAT_OS_WIN
+        ASSERT_GT(cat_socket_set_recv_buffer_size(&connSocket, 4 << 10), 0);
+#endif
+        cat_socket_crypto_options_t options;
+        cat_socket_crypto_options_init(&options, false);
+        options.context = (void *) &certs;
+        options.load_certificate = load_cert_test_callback;
+        ASSERT_TRUE(cat_socket_enable_crypto(&connSocket, &options));
+        server_ready = cat_true;
+#ifdef CAT_OS_WIN
+        for (int round = 0; round < 1000 && !close_peer && !test_done; round++) {
+            ASSERT_TRUE(cat_time_delay(1));
+        }
+        if (close_peer) {
+            ASSERT_TRUE(cat_socket_close(&connSocket));
+            peer_closed = cat_true;
+        }
+#else
+        for (int round = 0; round < 1000 && !test_done; round++) {
+            ASSERT_TRUE(cat_time_delay(1));
+        }
+#endif
+    });
+    DEFER(test_done = cat_true; server_wg(TEST_IO_TIMEOUT));
+
+#ifndef CAT_OS_WIN
+    std::string bg_payload(4 << 20, 'x');
+    uv_write_t bg_write = {};
+    uv_shutdown_t shutdown_req = {};
+    wait_group req_wg;
+    DEFER(req_wg(TEST_IO_TIMEOUT));
+#endif
+
+#ifdef CAT_OS_WIN
+    clientSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_PIPE);
+    ASSERT_NE(clientSocket, nullptr);
+    DEFER(cat_socket_close(clientSocket));
+    ASSERT_TRUE(cat_socket_connect_to(clientSocket, pipe_path.data(), pipe_path.size(), 0));
+#else
+    clientSocket = cat_socket_create(nullptr, CAT_SOCKET_TYPE_TCP);
+    ASSERT_NE(clientSocket, nullptr);
+    DEFER(cat_socket_close(clientSocket));
+    ASSERT_TRUE(cat_socket_connect_to(clientSocket, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_port(serverSocket, false)));
+#endif
+    cat_socket_crypto_options_t options;
+    cat_socket_crypto_options_init(&options, true);
+    options.ca_file = ".";
+    options.context = (void *) &certs;
+    options.load_ca = load_ca_test_callback;
+    options.peer_name = "localhost";
+    ASSERT_TRUE(cat_socket_enable_crypto(clientSocket, &options));
+
+    for (int round = 0; round < 1000 && !server_ready; round++) {
+        ASSERT_TRUE(cat_time_delay(1));
+    }
+    ASSERT_TRUE(server_ready);
+
+#ifdef CAT_OS_WIN
+    /* On Windows UV_NAMED_PIPE, uv_try_write() unconditionally returns
+     * UV_EAGAIN while uv_write() calls WriteFile() and fails synchronously
+     * once the peer handle is closed. */
+    close_peer = cat_true;
+    for (int round = 0; round < 1000 && !peer_closed; round++) {
+        ASSERT_TRUE(cat_time_delay(1));
+    }
+    ASSERT_TRUE(peer_closed);
+#else
+    ASSERT_GT(cat_socket_set_send_buffer_size(clientSocket, 8 << 10), 0);
+    uv_stream_t *stream = &clientSocket->internal->u.stream;
+    uv_buf_t bg_buf = uv_buf_init(bg_payload.data(), (unsigned int) bg_payload.size());
+    bg_write.data = &req_wg;
+    req_wg++;
+    ASSERT_EQ(uv_write(&bg_write, stream, &bg_buf, 1, [](uv_write_t *req, int) {
+        (*static_cast<wait_group *>(req->data))--;
+    }), 0);
+    ASSERT_GT(stream->write_queue_size, (size_t) 0);
+
+    shutdown_req.data = &req_wg;
+    req_wg++;
+    ASSERT_EQ(uv_shutdown(&shutdown_req, stream, [](uv_shutdown_t *req, int) {
+        (*static_cast<wait_group *>(req->data))--;
+    }), 0);
+#endif
+
+    const char msg[] = "ping";
+    cat_socket_write_vector_t small_vec = cat_socket_write_vector_init(msg, sizeof(msg) - 1);
+    ssize_t first_try = cat_socket_try_write(clientSocket, &small_vec, 1);
+    ssize_t second_try = cat_socket_try_write(clientSocket, &small_vec, 1);
+    ASSERT_LT(first_try, 0);
+    ASSERT_NE(first_try, (ssize_t) CAT_EAGAIN);
+    ASSERT_EQ(second_try, first_try);
+}
+
 #endif
 
 #endif

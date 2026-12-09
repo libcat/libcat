@@ -3834,7 +3834,12 @@ static cat_bool_t cat_socket_internal_write_encrypted(
 static void cat_socket_internal_try_write_encrypted_callback(uv_write_t *request, int status)
 {
     cat_socket_internal_t *socket_i = (cat_socket_internal_t *) request->data;
-    if (status == 0) {
+
+    (void) status;
+    /* A failed write sends none of these bytes, and a close cancels the
+     * request. The buffer must not stay full, or every later write waits for a
+     * write that never comes */
+    if (socket_i->ssl != NULL) {
         socket_i->ssl->write_buffer.length = 0;
     }
     cat_free(request);
@@ -3895,24 +3900,25 @@ static ssize_t cat_socket_internal_try_write_encrypted(
             CAT_LOG_DEBUG(SSL, "SSL %p expect send %zu encrypted bytes, actually %zu bytes was sent (raw data is %zu bytes)",
                 ssl, encrypted_length, (size_t) nwrite_encrypted, (size_t) nwrite);
 
-            // Store remaining encrypted data to write buffer
-            cat_buffer_append(&ssl->write_buffer,
-                encrypted_data + nwrite_encrypted, remaining_encrypted);
-
-            CAT_LOG_DEBUG(SSL, "SSL %p write buffer now has %zu bytes queued data", ssl, ssl->write_buffer.length);
             uv_write_t *request = (uv_write_t *) cat_malloc(sizeof(*request));
 #if CAT_ALLOC_HANDLE_ERRORS
             if (unlikely(request == NULL)) {
                 nwrite = cat_translate_sys_error(cat_sys_errno);
             } else
 #endif
-            {
+            if (unlikely(!cat_buffer_append(&ssl->write_buffer, encrypted_data + nwrite_encrypted, remaining_encrypted))) {
+                ssl->write_buffer.length = 0;
+                cat_free(request);
+                nwrite = cat_get_last_error_code();
+            } else {
                 uv_buf_t buf;
+                CAT_LOG_DEBUG(SSL, "SSL %p write buffer now has %zu bytes queued data", ssl, ssl->write_buffer.length);
                 request->data = socket_i;
                 buf.base = ssl->write_buffer.value;
                 buf.len = (cat_io_vector_length_t) ssl->write_buffer.length;
                 int error = uv_write(request, &socket_i->u.stream, &buf, 1, cat_socket_internal_try_write_encrypted_callback);
                 if (unlikely(error != 0)) {
+                    ssl->write_buffer.length = 0;
                     cat_free(request);
                     nwrite = error;
                 }
