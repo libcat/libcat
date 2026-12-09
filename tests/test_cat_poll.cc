@@ -1160,6 +1160,120 @@ TEST(cat_poll, retry_on_interrupt_keeps_the_total_timeout)
     ASSERT_LT(elapsed, 550);
 }
 
+namespace {
+
+void poll_ready_then_interrupt(cat_time_timeout_t *timer, cat_data_t *data)
+{
+    poll_interrupt_ready_s *ctx = (poll_interrupt_ready_s *) data;
+
+    (void) timer;
+    ASSERT_EQ(poll_pipe_s::write_one(ctx->ready_fd, 'r'), 1);
+    ASSERT_TRUE(ctx->signal->write_byte());
+}
+
+#ifndef CAT_OS_WIN
+struct poll_err_interrupt_s {
+    int *read_fd;
+    poll_pipe_s *signal;
+};
+
+void poll_close_reader_then_interrupt(cat_time_timeout_t *timer, cat_data_t *data)
+{
+    poll_err_interrupt_s *ctx = (poll_err_interrupt_s *) data;
+
+    (void) timer;
+    ASSERT_EQ(close(*ctx->read_fd), 0);
+    *ctx->read_fd = -1;
+    ASSERT_TRUE(ctx->signal->write_byte());
+}
+#endif
+
+} // namespace
+
+TEST(cat_poll_one, retry_on_interrupt_reports_same_round_readiness)
+{
+    poll_pipe_s signal;
+    ASSERT_TRUE(signal.open());
+    ASSERT_TRUE(cat_interrupt_source_set(signal.fds[0]));
+    DEFER(cat_interrupt_source_clear());
+    poll_pipe_s ready;
+    ASSERT_TRUE(ready.open());
+    poll_interrupt_ready_s ctx = {&signal, ready.fds[1]};
+    cat_time_timeout_t *writer = cat_time_timeout_init(poll_ready_then_interrupt, &ctx, 10);
+    ASSERT_NE(writer, nullptr);
+    DEFER(cat_time_timeout_close(writer));
+
+    cat_pollfd_events_t revents = POLLNONE;
+    cat_ret_t ret = cat_poll_one_ex(ready.fds[0], POLLIN, &revents, 500,
+        CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
+
+    ASSERT_EQ(ret, CAT_RET_OK);
+    ASSERT_NE(revents & POLLIN, 0);
+}
+
+#ifndef CAT_OS_WIN
+TEST(cat_poll, retry_on_interrupt_reports_same_round_pollerr)
+{
+    poll_pipe_s signal;
+    ASSERT_TRUE(signal.open());
+    ASSERT_TRUE(cat_interrupt_source_set(signal.fds[0]));
+    DEFER(cat_interrupt_source_clear());
+
+    {
+        int p[2] = {-1, -1};
+        ASSERT_EQ(pipe(p), 0);
+        DEFER({
+            if (p[0] >= 0) {
+                close(p[0]);
+            }
+            if (p[1] >= 0) {
+                close(p[1]);
+            }
+        });
+        poll_err_interrupt_s ctx = {&p[0], &signal};
+        cat_time_timeout_t *trigger = cat_time_timeout_init(poll_close_reader_then_interrupt, &ctx, 10);
+        ASSERT_NE(trigger, nullptr);
+        DEFER(cat_time_timeout_close(trigger));
+
+        cat_pollfd_events_t revents = POLLNONE;
+        cat_msec_t start = cat_time_msec2();
+        cat_ret_t ret = cat_poll_one_ex(p[1], POLLIN, &revents, 500,
+            CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
+        cat_msec_t elapsed = cat_time_msec2() - start;
+
+        EXPECT_EQ(ret, CAT_RET_OK);
+        EXPECT_NE(revents & POLLERR, 0);
+        EXPECT_LT(elapsed, 250);
+    }
+
+    {
+        int p[2] = {-1, -1};
+        ASSERT_EQ(pipe(p), 0);
+        DEFER({
+            if (p[0] >= 0) {
+                close(p[0]);
+            }
+            if (p[1] >= 0) {
+                close(p[1]);
+            }
+        });
+        poll_err_interrupt_s ctx = {&p[0], &signal};
+        cat_time_timeout_t *trigger = cat_time_timeout_init(poll_close_reader_then_interrupt, &ctx, 10);
+        ASSERT_NE(trigger, nullptr);
+        DEFER(cat_time_timeout_close(trigger));
+
+        cat_pollfd_t descriptor = {p[1], POLLIN, POLLNONE};
+        cat_msec_t start = cat_time_msec2();
+        int ret = cat_poll_ex(&descriptor, 1, 500, CAT_POLL_FLAG_RETRY_ON_INTERRUPT);
+        cat_msec_t elapsed = cat_time_msec2() - start;
+
+        EXPECT_EQ(ret, 1);
+        EXPECT_NE(descriptor.revents & POLLERR, 0);
+        EXPECT_LT(elapsed, 250);
+    }
+}
+#endif
+
 /* cat_poll_one() must report a hangup for an empty request as cat_poll() does.
  * kqueue registers a watch only for read and write, so the empty request names
  * nothing there and the hangup is lost */
