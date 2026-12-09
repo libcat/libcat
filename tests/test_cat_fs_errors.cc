@@ -289,46 +289,6 @@ TEST(cat_fs, canceled_open_closes_unclaimed_descriptor)
 }
 
 #if GTEST_HAS_DEATH_TEST
-TEST(cat_fs, shutdown_with_blocked_flock_uses_existing_fail_stop)
-{
-    ASSERT_GT(TEST_IO_TIMEOUT, 0);
-    const std::string path = get_random_path() + "-" + std::to_string(getpid());
-    cat_file_t first = cat_fs_open(path.c_str(), CAT_FS_OPEN_FLAG_CREAT | CAT_FS_OPEN_FLAG_RDWR, 0600);
-    ASSERT_GE(first, 0);
-    DEFER(cat_fs_close(first));
-    DEFER(if (file_exists(path.c_str())) { cat_fs_unlink(path.c_str()); });
-    cat_file_t second = cat_fs_open(path.c_str(), CAT_FS_OPEN_FLAG_RDWR);
-    ASSERT_GE(second, 0);
-    DEFER(cat_fs_close(second));
-    ASSERT_EQ(cat_fs_unlink(path.c_str()), 0);
-    ASSERT_EXIT({
-        alarm(static_cast<unsigned int>((TEST_IO_TIMEOUT + 999) / 1000));
-        if (cat_fs_flock(first, CAT_FS_FLOCK_FLAG_EXCLUSIVE) != 0) {
-            std::exit(1);
-        }
-        int locked = 0;
-        cat_errno_t error = 0;
-        cat_coroutine_t *waiter = co([&] {
-            locked = cat_fs_flock(second, CAT_FS_FLOCK_FLAG_EXCLUSIVE);
-            error = cat_get_last_error_code();
-        });
-        const cat_nsec_t start = cat_time_nsec();
-        const cat_nsec_t timeout = static_cast<cat_nsec_t>(TEST_IO_TIMEOUT) * 1000 * 1000;
-        while (!has_blocked_io(SYS_flock, second)) {
-            if (cat_time_nsec() - start >= timeout || cat_time_delay(1) != CAT_RET_OK) {
-                std::exit(2);
-            }
-        }
-        if (!cat_coroutine_resume(waiter, nullptr, nullptr) ||
-            locked != -1 || error != CAT_ECANCELED) {
-            std::exit(3);
-        }
-        // Unix's existing blocked-thread shutdown ends this death-test child.
-        cat_runtime_shutdown_all();
-        std::exit(4);
-    }, testing::KilledBySignal(SIGKILL), "");
-}
-
 TEST(cat_fs, canceled_queued_flock_allows_shutdown)
 {
     ASSERT_GT(TEST_IO_TIMEOUT, 0);
@@ -439,6 +399,120 @@ TEST(cat_fs, flock_thread_limit_failure_and_recovery)
     }, testing::ExitedWithCode(0), "");
 }
 #endif
+#endif
+
+#if GTEST_HAS_DEATH_TEST
+namespace {
+void start_flock_death_watchdog(void)
+{
+#ifdef CAT_OS_WIN
+    uv_thread_t watchdog;
+    if (uv_thread_create(&watchdog, [](void *) {
+        cat_sys_sleep(static_cast<unsigned int>((TEST_IO_TIMEOUT + 999) / 1000));
+        TerminateProcess(GetCurrentProcess(), 99);
+    }, nullptr) == 0) {
+        CloseHandle(watchdog);
+    }
+#else
+    alarm(static_cast<unsigned int>((TEST_IO_TIMEOUT + 999) / 1000));
+#endif
+}
+} // namespace
+
+TEST(cat_fs, shutdown_with_blocked_flock_cancels_the_wait)
+{
+    ASSERT_GT(TEST_IO_TIMEOUT, 0);
+    ASSERT_EXIT({
+        start_flock_death_watchdog();
+        const std::string path = get_random_path() + "-" + std::to_string(cat_getpid());
+        cat_file_t first = cat_fs_open(path.c_str(), CAT_FS_OPEN_FLAG_CREAT | CAT_FS_OPEN_FLAG_RDWR, 0600);
+        cat_file_t second = cat_fs_open(path.c_str(), CAT_FS_OPEN_FLAG_RDWR);
+        if (first < 0 || second < 0 || cat_fs_unlink(path.c_str()) != 0) {
+            std::exit(5);
+        }
+        if (cat_fs_flock(first, CAT_FS_FLOCK_FLAG_EXCLUSIVE) != 0) {
+            std::exit(1);
+        }
+        int locked = 0;
+        cat_errno_t error = 0;
+        cat_coroutine_t *waiter = co([&] {
+            locked = cat_fs_flock(second, CAT_FS_FLOCK_FLAG_EXCLUSIVE);
+            error = cat_get_last_error_code();
+        });
+        /* the lock is held, so the waiter parks until the work gives up */
+        if (locked != 0 || error != 0) {
+            std::exit(2);
+        }
+        if (!cat_coroutine_resume(waiter, nullptr, nullptr) ||
+            locked != -1 || error != CAT_ECANCELED) {
+            std::exit(3);
+        }
+        /* the shutdown cancels the wait instead of killing the process */
+        if (!cat_event_runtime_shutdown()) {
+            std::exit(4);
+        }
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+
+TEST(cat_fs, shutdown_while_canceled_flock_is_still_queued_waits_for_threadpool)
+{
+    ASSERT_GT(TEST_IO_TIMEOUT, 0);
+    char *original_pool_size = cat_env_get_silent("CAT_TPS", nullptr);
+    DEFER({
+        if (original_pool_size == nullptr) {
+            EXPECT_EQ(uv_os_unsetenv("CAT_TPS"), 0);
+        } else {
+            EXPECT_TRUE(cat_env_set("CAT_TPS", original_pool_size));
+        }
+        cat_free(original_pool_size);
+    });
+    ASSERT_TRUE(cat_env_set("CAT_TPS", "1"));
+    ASSERT_EXIT({
+        start_flock_death_watchdog();
+        const std::string path = get_random_path() + "-" + std::to_string(cat_getpid());
+        cat_file_t file = cat_fs_open(path.c_str(), CAT_FS_OPEN_FLAG_CREAT | CAT_FS_OPEN_FLAG_RDWR, 0600);
+        if (file < 0 || cat_fs_unlink(path.c_str()) != 0) {
+            std::exit(5);
+        }
+        uv_sem_t ready;
+        uv_sem_t release;
+        if (uv_sem_init(&ready, 0) != 0 || uv_sem_init(&release, 0) != 0) {
+            std::exit(1);
+        }
+        cat_coroutine_t *blocker = co([&] {
+            (void) work(CAT_WORK_KIND_FAST_IO, [&] {
+                uv_sem_post(&ready);
+                uv_sem_wait(&release);
+            }, TEST_IO_TIMEOUT);
+        });
+        uv_sem_wait(&ready);
+        int locked = 0;
+        cat_coroutine_t *waiter = co([&] {
+            locked = cat_fs_flock(file, CAT_FS_FLOCK_FLAG_EXCLUSIVE);
+        });
+        /* Cancel both coroutines while flock_cb is still queued behind blocker */
+        if (!cat_coroutine_resume(waiter, nullptr, nullptr) || locked != -1 ||
+            !cat_coroutine_resume(blocker, nullptr, nullptr)) {
+            std::exit(2);
+        }
+        uv_thread_t releaser;
+        if (uv_thread_create(&releaser, [](void *arg) {
+            cat_sys_usleep(5000);
+            uv_sem_post(static_cast<uv_sem_t *>(arg));
+        }, &release) != 0) {
+            std::exit(3);
+        }
+        /* Shutdown starts before releaser posts, so flock_cb runs after shutdown tasks */
+        if (!cat_stop() || !cat_runtime_shutdown_all() || !cat_runtime_close_all()) {
+            std::exit(4);
+        }
+        uv_thread_join(&releaser);
+        uv_sem_destroy(&release);
+        uv_sem_destroy(&ready);
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
 #endif
 
 TEST(cat_fs, content_errors)

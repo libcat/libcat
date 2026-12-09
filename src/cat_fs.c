@@ -2540,17 +2540,50 @@ CAT_API int cat_fs_closedir(cat_dir_t *dir)
     return error;
 }
 
+enum {
+    /* cross-thread flags in data->state */
+    CAT_FS_FLOCK_STATE_NON_BLOCKING  = 1U << 0,
+    CAT_FS_FLOCK_STATE_STARTED       = 1U << 1,
+    CAT_FS_FLOCK_STATE_WORK_NOTIFIED = 1U << 2,
+    CAT_FS_FLOCK_STATE_DONE          = 1U << 3,
+    CAT_FS_FLOCK_STATE_CANCELLED     = 1U << 4,
+
+    /* event-loop-thread-only flags in data->flags */
+    CAT_FS_FLOCK_FLAG_WORK_DONE        = 1U << 0,
+    CAT_FS_FLOCK_FLAG_ASYNC_CLOSED     = 1U << 1,
+    CAT_FS_FLOCK_FLAG_WORK_ABANDONED   = 1U << 2,
+    CAT_FS_FLOCK_FLAG_SHUTDOWN_PENDING = 1U << 3,
+};
+
 typedef struct cat_fs_flock_data_s {
     cat_fs_work_ret_t ret;
     cat_file_t fd;
     cat_fs_flock_flags_t op;
-    cat_bool_t non_blocking; /* operation is non-blocking (UN/NB) */
-    cat_atomic_bool_t started; /* new thread in worker, read by other threads */
-    cat_atomic_bool_t done; /* new thread finished, read by other threads */
+    uint32_t flags;
+    cat_atomic_uint32_t state;
     uv_thread_t tid;
     cat_async_t async;
     cat_event_shutdown_task_t *shutdown_task;
 } cat_fs_flock_data_t;
+
+static cat_always_inline cat_bool_t cat_fs_flock_state_has(const cat_fs_flock_data_t *data, uint32_t mask)
+{
+    return (cat_atomic_uint32_load(&((cat_fs_flock_data_t *) data)->state) & mask) != 0;
+}
+
+static cat_always_inline void cat_fs_flock_state_add(cat_fs_flock_data_t *data, uint32_t bits)
+{
+    uint32_t current = cat_atomic_uint32_load(&data->state);
+    while (!cat_atomic_uint32_compare_exchange_weak(&data->state, &current, current | bits)) {
+    }
+}
+
+static cat_always_inline void cat_fs_flock_state_clear(cat_fs_flock_data_t *data, uint32_t bits)
+{
+    uint32_t current = cat_atomic_uint32_load(&data->state);
+    while (!cat_atomic_uint32_compare_exchange_weak(&data->state, &current, current & ~bits)) {
+    }
+}
 
 /*
 * original flock(2) platform-specific implement
@@ -2562,10 +2595,18 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     int op = data->op;
 #ifdef CAT_OS_WIN
     // Windows implement
+# define FLOCK_CANCELLABLE
     int op_type = op & (CAT_FS_FLOCK_FLAG_SHARED | CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_UNLOCK);
     DWORD le;
     HANDLE hFile;
     OVERLAPPED overlapped = { 0 };
+    if (!cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_NON_BLOCKING) &&
+        cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+        data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
+        data->ret.error.val.cat_errno = CAT_ECANCELED;
+        data->ret.ret.num = -1;
+        goto _done;
+    }
     /* Negative descriptors trigger CRT assertions before handle lookup can fail. */
     if (fd < 0 || INVALID_HANDLE_VALUE == (hFile = uv_get_osfhandle(fd))) {
         // bad fd, return error
@@ -2604,10 +2645,38 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
         goto _done;
     }
 
+    if ((CAT_FS_FLOCK_FLAG_NONBLOCK & op) == 0) {
+        /* Poll non-blocking LockFileEx so shutdown can join the worker instead
+         * of calling TerminateThread while thread startup holds loader locks. */
+        DWORD lock_flags = LOCKFILE_FAIL_IMMEDIATELY |
+            ((CAT_FS_FLOCK_FLAG_EXCLUSIVE == op_type) ? LOCKFILE_EXCLUSIVE_LOCK : 0);
+        while (1) {
+            memset(&overlapped, 0, sizeof(overlapped));
+            if (LockFileEx(hFile, lock_flags, 0, MAXDWORD, MAXDWORD, &overlapped)) {
+                data->ret.ret.num = 0;
+                goto _done;
+            }
+            le = GetLastError();
+            if (le != ERROR_LOCK_VIOLATION) {
+                data->ret.error.type = CAT_FS_ERROR_WIN32;
+                data->ret.error.val.le = le;
+                data->ret.ret.num = -1;
+                goto _done;
+            }
+            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+                data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
+                data->ret.error.val.cat_errno = CAT_ECANCELED;
+                data->ret.ret.num = -1;
+                goto _done;
+            }
+            uv_sleep(1);
+        }
+    }
+
     if (LockFileEx(
         hFile,
         (
-            ((CAT_FS_FLOCK_FLAG_NONBLOCK & op) ? LOCKFILE_FAIL_IMMEDIATELY : 0) |
+            LOCKFILE_FAIL_IMMEDIATELY |
             ((CAT_FS_FLOCK_FLAG_EXCLUSIVE == op_type) ? LOCKFILE_EXCLUSIVE_LOCK : 0)
         ),
         0,
@@ -2620,15 +2689,6 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
         goto _done;
     }
 
-    if ((CAT_FS_FLOCK_FLAG_NONBLOCK & op) != CAT_FS_FLOCK_FLAG_NONBLOCK) {
-        // blocking lock failed
-        // printf("b done\n");
-        data->ret.error.type = CAT_FS_ERROR_WIN32;
-        data->ret.error.val.le = GetLastError();
-        data->ret.ret.num = -1;
-        goto _done;
-    }
-
     // if LOCK_NB is set, but we donot get lock
     // we should unlock it after it was done (cancelling lock behavior)
     // printf("nb wait\n");
@@ -2637,7 +2697,7 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     data->ret.ret.num = -1;
 
     // tell calling thread return
-    cat_atomic_bool_store(&data->done, cat_true);
+    cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_DONE);
     cat_async_notify(&data->async);
 
     DWORD dummy;
@@ -2658,10 +2718,38 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     int operation = 0;
 # ifdef LOCK_NB
 #  define FLOCK_HAVE_NB
+#  define FLOCK_CANCELLABLE
     operation = op;
 # else
     operation = op & (CAT_FS_FLOCK_FLAG_SHARED | CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_UNLOCK);
 # endif // LOCK_NB
+# ifdef FLOCK_HAVE_NB
+    if (!cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_NON_BLOCKING)) {
+        /* a blocking flock can not be interrupted, so wait in a poll loop that
+         * a shutdown can stop */
+        operation |= LOCK_NB;
+        while (1) {
+            if (flock(fd, operation) == 0) {
+                data->ret.ret.num = 0;
+                data->ret.error.type = CAT_FS_ERROR_NONE;
+                goto _done;
+            }
+            if (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR) {
+                data->ret.ret.num = -1;
+                data->ret.error.type = CAT_FS_ERROR_ERRNO;
+                data->ret.error.val.error = errno;
+                goto _done;
+            }
+            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+                data->ret.ret.num = -1;
+                data->ret.error.type = CAT_FS_ERROR_ERRNO;
+                data->ret.error.val.error = ECANCELED;
+                goto _done;
+            }
+            uv_sleep(1);
+        }
+    }
+# endif // FLOCK_HAVE_NB
     data->ret.ret.num = flock(fd, operation);
     if (data->ret.ret.num != 0) {
         data->ret.error.type = CAT_FS_ERROR_ERRNO;
@@ -2673,8 +2761,8 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
 #elif defined(F_SETLK) && defined(F_SETLKW) && defined(F_RDLCK) && defined(F_WRLCK) && defined(F_UNLCK)
     // fcntl implement
 # define FLOCK_HAVE_NB
+# define FLOCK_CANCELLABLE
     int op_type = op & (CAT_FS_FLOCK_FLAG_SHARED | CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_UNLOCK);
-    int cmd = (CAT_FS_FLOCK_FLAG_NONBLOCK == (op & CAT_FS_FLOCK_FLAG_NONBLOCK)) ? F_SETLK : F_SETLKW;
     struct flock lbuf = {
         .l_whence = SEEK_SET,
         .l_start = 0,
@@ -2687,7 +2775,31 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     } else if (CAT_FS_FLOCK_FLAG_UNLOCK == op_type) {
         lbuf.l_type = F_UNLCK;
     }
-    data->ret.ret.num = fcntl(fd, cmd, &lbuf);
+    if (!cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_NON_BLOCKING)) {
+        /* a blocking fcntl can not be interrupted, so wait in a poll loop that
+         * a shutdown can stop */
+        while (1) {
+            if (fcntl(fd, F_SETLK, &lbuf) != -1) {
+                data->ret.ret.num = 0;
+                data->ret.error.type = CAT_FS_ERROR_NONE;
+                goto _done;
+            }
+            if (errno != EACCES && errno != EAGAIN && errno != EINTR) {
+                data->ret.ret.num = -1;
+                data->ret.error.type = CAT_FS_ERROR_ERRNO;
+                data->ret.error.val.error = errno;
+                goto _done;
+            }
+            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+                data->ret.ret.num = -1;
+                data->ret.error.type = CAT_FS_ERROR_ERRNO;
+                data->ret.error.val.error = ECANCELED;
+                goto _done;
+            }
+            uv_sleep(1);
+        }
+    }
+    data->ret.ret.num = fcntl(fd, F_SETLK, &lbuf);
     if (data->ret.ret.num == -1) {
         data->ret.error.type = CAT_FS_ERROR_ERRNO;
         data->ret.error.val.error = errno;
@@ -2737,8 +2849,8 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     goto _done;
 #endif // LOCK_EX...
     _done:
-    cat_atomic_bool_store(&data->done, cat_true);
-    if (!data->non_blocking) {
+    cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_DONE);
+    if (!cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_NON_BLOCKING)) {
         cat_async_notify(&data->async);
     }
 }
@@ -2747,6 +2859,9 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
 static void cat_fs_flock_cb(cat_data_t *ptr)
 {
     cat_fs_flock_data_t *data = (cat_fs_flock_data_t *) ptr;
+    if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+        return;
+    }
     // we do not put blocking flock into thread pool directly,
     // we create another thread to do flock to avoid deadlock when thread pool is full
     // (all threads in pool waiting flock(xx, LOCK_EX), while flock(xx, LOCK_UN) after them in queue)
@@ -2757,14 +2872,15 @@ static void cat_fs_flock_cb(cat_data_t *ptr)
     /* Set the flag before the thread exists. The thread may finish and notify
      * the loop before this callback returns, and the cleanup of the waiter must
      * already see that there is a thread to join. */
-    cat_atomic_bool_store(&data->started, cat_true);
+    cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_STARTED);
     int error = uv_thread_create_ex(&data->tid, &params, cat_fs_orig_flock, data);
     if (0 != error) {
         // printf("thread failed\n");
-        cat_atomic_bool_store(&data->started, cat_false);
+        cat_fs_flock_state_clear(data, CAT_FS_FLOCK_STATE_STARTED);
         data->ret.ret.num = -1;
         data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
         data->ret.error.val.cat_errno = error;
+        cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_WORK_NOTIFIED);
         cat_async_notify(&data->async);
     }
 }
@@ -2773,17 +2889,21 @@ static void cat_fs_flock_data_cleanup(cat_async_t *async)
 {
     cat_fs_flock_data_t *data = cat_container_of(async, cat_fs_flock_data_t, async);
 
-    cat_bool_t started = cat_atomic_bool_load(&data->started);
-    cat_bool_t done = cat_atomic_bool_load(&data->done);
-
-    CAT_ASSERT(!started || done);
     if (data->shutdown_task != NULL) {
         cat_event_unregister_runtime_shutdown_task(data->shutdown_task);
     }
-    if (started) {
+    if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_STARTED)) {
         uv_thread_join(&data->tid); // shell we run it in work()?
+#ifdef FLOCK_CANCELLABLE
+        /* a cancellation ends the poll loop, and the thread sets done before it
+         * returns */
+        CAT_ASSERT(cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_DONE));
+#endif
     }
-    cat_sys_free(data);
+    data->flags |= CAT_FS_FLOCK_FLAG_ASYNC_CLOSED;
+    if (data->flags & CAT_FS_FLOCK_FLAG_WORK_DONE) {
+        cat_sys_free(data);
+    }
 }
 
 static void cat_fs_flock_data_free(cat_data_t *ptr)
@@ -2791,29 +2911,64 @@ static void cat_fs_flock_data_free(cat_data_t *ptr)
     cat_sys_free(ptr);
 }
 
+static void cat_fs_flock_shutdown_finish(cat_fs_flock_data_t *data)
+{
+    if (!cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_STARTED)) {
+        /* The work callback finished without spawning a thread, so no worker
+         * can touch data->async anymore. */
+        (void) cat_async_force_close(&data->async, cat_fs_flock_data_cleanup);
+        return;
+    }
+#ifdef FLOCK_CANCELLABLE
+    /* Join the polling worker before uv_close() so its final uv_async_send()
+     * completes before the async handle begins closing. */
+    uv_thread_join(&data->tid);
+    CAT_ASSERT(cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_DONE));
+    cat_fs_flock_state_clear(data, CAT_FS_FLOCK_STATE_STARTED);
+    (void) cat_async_force_close(&data->async, cat_fs_flock_data_cleanup);
+#else
+    if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_DONE)) {
+        uv_thread_join(&data->tid);
+        cat_fs_flock_state_clear(data, CAT_FS_FLOCK_STATE_STARTED);
+        (void) cat_async_force_close(&data->async, cat_fs_flock_data_cleanup);
+    }
+    /* Otherwise the platform has no non-blocking form, so the blocked thread
+     * can not be stopped before the process ends. */
+#endif
+}
+
+static void cat_fs_flock_work_done(cat_data_t *ptr)
+{
+    cat_fs_flock_data_t *data = (cat_fs_flock_data_t *) ptr;
+
+    data->flags |= CAT_FS_FLOCK_FLAG_WORK_DONE;
+    if (data->flags & CAT_FS_FLOCK_FLAG_ASYNC_CLOSED) {
+        cat_sys_free(data);
+        return;
+    }
+    if (data->flags & CAT_FS_FLOCK_FLAG_SHUTDOWN_PENDING) {
+        cat_fs_flock_shutdown_finish(data);
+        return;
+    }
+    if ((data->flags & CAT_FS_FLOCK_FLAG_WORK_ABANDONED) &&
+        !cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_STARTED | CAT_FS_FLOCK_STATE_WORK_NOTIFIED)) {
+        (void) cat_async_force_close(&data->async, cat_fs_flock_data_cleanup);
+    }
+}
+
 static void cat_fs_flock_shutdown(cat_data_t *ptr)
 {
     cat_fs_flock_data_t *data = (cat_fs_flock_data_t *) ptr;
 
-    if (!cat_atomic_bool_load(&data->started)) {
-        /* the work callback never ran, so there is no thread to join. Close the
-         * handle if the failed wait left it open; a close that is already in
-         * flight is refused and frees the data through its callback */
-        data->shutdown_task = NULL;
-        cat_async_close(&data->async, cat_fs_flock_data_cleanup);
+    /* cat_event_runtime_shutdown() frees the task node right after this call */
+    data->shutdown_task = NULL;
+    cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_CANCELLED);
+    if (!(data->flags & CAT_FS_FLOCK_FLAG_WORK_DONE)) {
+        /* The threadpool still owns data until cat_work_after_done runs. */
+        data->flags |= CAT_FS_FLOCK_FLAG_SHUTDOWN_PENDING;
         return;
     }
-    if (!cat_atomic_bool_load(&data->done)) {
-        // try to kill thread as much as possible
-#ifndef CAT_OS_WIN
-        (void) pthread_kill(data->tid, SIGKILL);
-#else
-        (void) TerminateThread(data->tid, 1);
-#endif
-        // force close
-        data->shutdown_task = NULL;
-        cat_async_close(&data->async, cat_fs_flock_data_cleanup);
-    }
+    cat_fs_flock_shutdown_finish(data);
 }
 
 #ifdef FLOCK_HAVE_NB
@@ -2842,23 +2997,32 @@ static cat_always_inline int cat_fs_flock_impl(cat_file_t fd, cat_fs_flock_flags
         cat_update_last_error_of_syscall("Malloc for fs flock failed");
         return -1;
     }
+    cat_bool_t non_blocking =
+        ((op & (CAT_FS_FLOCK_FLAG_SHARED | CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_UNLOCK)) == CAT_FS_FLOCK_FLAG_UNLOCK) ||
+        (op & _CAT_FS_FLOCK_FLAG_NONBLOCK);
     memset(&data->ret, 0, sizeof(data->ret));
     data->fd = fd;
     data->op = op;
-    cat_atomic_bool_init(&data->started, cat_false);
-    cat_atomic_bool_init(&data->done, cat_false);
-    data->non_blocking = ((data->op & (CAT_FS_FLOCK_FLAG_SHARED | CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_UNLOCK)) == CAT_FS_FLOCK_FLAG_UNLOCK) || (data->op & _CAT_FS_FLOCK_FLAG_NONBLOCK);
+    data->flags = 0;
+    cat_atomic_uint32_init(&data->state, non_blocking ? CAT_FS_FLOCK_STATE_NON_BLOCKING : 0);
     data->shutdown_task = NULL;
-    if (data->non_blocking) {
+    if (non_blocking) {
         // operation is non-blocking, things done immediately
         if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_orig_flock, cat_fs_flock_data_free, data, CAT_TIMEOUT_FOREVER)) {
             return -1;
         }
     } else {
         if (cat_async_create(&data->async) != &data->async) {
+            cat_sys_free(data);
             return -1;
         }
-        if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_flock_cb, NULL, data, CAT_TIMEOUT_FOREVER)) {
+        if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_flock_cb, cat_fs_flock_work_done, data, CAT_TIMEOUT_FOREVER)) {
+            data->flags |= CAT_FS_FLOCK_FLAG_WORK_ABANDONED;
+            if ((data->flags & CAT_FS_FLOCK_FLAG_WORK_DONE) &&
+                !cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_STARTED | CAT_FS_FLOCK_STATE_WORK_NOTIFIED)) {
+                cat_async_close(&data->async, cat_fs_flock_data_cleanup);
+                return -1;
+            }
             data->shutdown_task = cat_event_register_runtime_shutdown_task(cat_fs_flock_shutdown, data);
             cat_async_cleanup(&data->async, cat_fs_flock_data_cleanup);
             return -1;
