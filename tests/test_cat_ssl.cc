@@ -1946,4 +1946,394 @@ TEST(cat_ssl, multi_record_data_remains_visible_to_has_buffered_data)
     ASSERT_FALSE(cat_socket_has_buffered_data(&client));
 }
 
+TEST(cat_ssl, handshake_with_large_certificate_chain_does_not_deadlock)
+{
+    X509KeyCertPairConfig config = {
+        {"keyType", "RSA2048"},
+        {"C", "CN"},
+        {"O", "Test"},
+        {"CN", "localhost"},
+        {"notBeforeOffsetSeconds", 0},
+        {"notAfterOffsetSeconds", 30 * 86400},
+        {"keyUsage", "critical,digitalSignature,keyEncipherment"},
+        {"extKeyUsage", "critical,serverAuth"},
+        {"basicConstraints", "critical,CA:FALSE"},
+        {"subjectAltName", "DNS:localhost,IP:127.0.0.1"},
+    };
+    auto pair = X509KeyCertPair::create(config);
+    ASSERT_NE(pair, nullptr);
+    auto paths = pair->exportPEMs();
+    std::string single_cert = pair->certPEMString();
+
+    /* Sweep chain lengths spanning the 16709-byte write_buffer and 17408-byte
+     * default BIO pair capacities so flights between 16710 and 17408 bytes are
+     * covered alongside multi-BIO-fill flights above 17408 bytes. */
+    for (int cert_count = 18; cert_count <= 25; cert_count++) {
+        std::string chain_pem;
+        for (int idx = 0; idx < cert_count; idx++) {
+            chain_pem += single_cert;
+        }
+        std::string chain_path = get_random_path() + ".pem";
+        FILE *fp = fopen(chain_path.c_str(), "wb");
+        ASSERT_NE(fp, nullptr);
+        ASSERT_EQ(fwrite(chain_pem.data(), 1, chain_pem.size(), fp), chain_pem.size());
+        ASSERT_EQ(fclose(fp), 0);
+        DEFER(cat_fs_unlink(chain_path.c_str()));
+
+        cat_socket_t server, client, connection;
+        ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+        DEFER(cat_socket_close(&server));
+        ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+        ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+        ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+        DEFER(cat_socket_close(&client));
+        ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+            cat_socket_get_sock_port(&server)));
+
+        ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+        DEFER(cat_socket_close(&connection));
+        ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+        cat_socket_crypto_options_t server_options, client_options;
+        cat_socket_crypto_options_init(&server_options, cat_false);
+        server_options.certificate = chain_path.c_str();
+        server_options.certificate_key = paths.key;
+        server_options.no_ticket = cat_true;
+        cat_socket_crypto_options_init(&client_options, cat_true);
+        client_options.verify_peer = cat_false;
+        client_options.verify_peer_name = cat_false;
+
+        wait_group wg;
+        cat_bool_t server_ready = cat_false;
+        co([&] {
+            wg++;
+            DEFER(wg--);
+            server_ready = cat_socket_enable_crypto_ex(&connection, &server_options, TEST_IO_TIMEOUT);
+            if (server_ready) {
+                char req[2] = {};
+                EXPECT_EQ(cat_socket_read_ex(&connection, req, sizeof(req), TEST_IO_TIMEOUT), 2);
+                EXPECT_EQ(std::string(req, 2), "hi");
+                EXPECT_TRUE(cat_socket_send_ex(&connection, CAT_STRL("ok"), TEST_IO_TIMEOUT));
+            }
+        });
+
+        cat_bool_t client_ready = cat_socket_enable_crypto_ex(&client, &client_options, TEST_IO_TIMEOUT);
+        ASSERT_TRUE(client_ready) << "cert_count=" << cert_count;
+        ASSERT_TRUE(cat_socket_send_ex(&client, CAT_STRL("hi"), TEST_IO_TIMEOUT));
+        char buf[2] = {};
+        ASSERT_EQ(cat_socket_read_ex(&client, buf, sizeof(buf), TEST_IO_TIMEOUT), 2);
+        ASSERT_EQ(std::string(buf, 2), "ok");
+        ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+        ASSERT_TRUE(server_ready);
+    }
+}
+
+namespace {
+
+struct custom_ext_cert_ctx_s {
+    EVP_PKEY *pkey;
+    X509 *cert;
+};
+
+cat_bool_t load_custom_ext_cert_callback(cat_ssl_context_t *context, cat_socket_crypto_options_t *options)
+{
+    const custom_ext_cert_ctx_s *cert_ctx = (const custom_ext_cert_ctx_s *) options->context;
+
+    if (SSL_CTX_use_certificate(context->ctx, cert_ctx->cert) != 1 ||
+        SSL_CTX_use_PrivateKey(context->ctx, cert_ctx->pkey) != 1 ||
+        SSL_CTX_check_private_key(context->ctx) != 1) {
+        return cat_false;
+    }
+    return cat_true;
+}
+
+cat_bool_t extend_handshake_read_buffer_callback(cat_ssl_t *ssl, void *data)
+{
+    size_t target_size = *(const size_t *) data;
+    return cat_buffer_extend(&ssl->read_buffer, target_size);
+}
+
+X509 *create_x509_with_custom_extension(EVP_PKEY *pkey, size_t ext_len)
+{
+    X509 *x509 = X509_new();
+    if (x509 == nullptr) {
+        return nullptr;
+    }
+    if (X509_set_version(x509, 2) != 1 ||
+        ASN1_INTEGER_set(X509_get_serialNumber(x509), 1) != 1 ||
+        X509_gmtime_adj(X509_getm_notBefore(x509), 0) == nullptr ||
+        X509_gmtime_adj(X509_getm_notAfter(x509), 86400) == nullptr ||
+        X509_set_pubkey(x509, pkey) != 1) {
+        X509_free(x509);
+        return nullptr;
+    }
+
+    X509_NAME *name = (X509_NAME *) X509_get_subject_name(x509);
+    if (X509_NAME_add_entry_by_txt(name, "CN", MBSTRING_ASC,
+            (const unsigned char *) "localhost", -1, -1, 0) != 1 ||
+        X509_set_issuer_name(x509, name) != 1) {
+        X509_free(x509);
+        return nullptr;
+    }
+
+    X509V3_CTX v3ctx = {};
+    X509V3_set_ctx(&v3ctx, x509, x509, nullptr, nullptr, 0);
+    X509_EXTENSION *san = X509V3_EXT_conf_nid(nullptr, &v3ctx,
+        NID_subject_alt_name, "DNS:localhost,IP:127.0.0.1");
+    if (san == nullptr || X509_add_ext(x509, san, -1) != 1) {
+        X509_EXTENSION_free(san);
+        X509_free(x509);
+        return nullptr;
+    }
+    X509_EXTENSION_free(san);
+
+    if (ext_len > 0) {
+        ASN1_OBJECT *obj = OBJ_txt2obj("1.2.3.4.5.6.7.8.1", 1);
+        ASN1_OCTET_STRING *oct = ASN1_OCTET_STRING_new();
+        std::string payload(ext_len, 'E');
+        if (obj == nullptr || oct == nullptr ||
+            ASN1_OCTET_STRING_set(oct, (const unsigned char *) payload.data(),
+                (int) payload.size()) != 1) {
+            ASN1_OCTET_STRING_free(oct);
+            ASN1_OBJECT_free(obj);
+            X509_free(x509);
+            return nullptr;
+        }
+        X509_EXTENSION *custom = X509_EXTENSION_create_by_OBJ(nullptr, obj, 0, oct);
+        ASN1_OCTET_STRING_free(oct);
+        ASN1_OBJECT_free(obj);
+        if (custom == nullptr || X509_add_ext(x509, custom, -1) != 1) {
+            X509_EXTENSION_free(custom);
+            X509_free(x509);
+            return nullptr;
+        }
+        X509_EXTENSION_free(custom);
+    }
+
+    if (X509_sign(x509, pkey, EVP_sha256()) == 0) {
+        X509_free(x509);
+        return nullptr;
+    }
+    return x509;
+}
+
+} // namespace
+
+TEST(cat_ssl, handshake_with_arbitrary_certificate_extension_sizes)
+{
+    EVP_PKEY *pkey = EVP_RSA_gen(2048);
+    ASSERT_NE(pkey, nullptr);
+    DEFER(EVP_PKEY_free(pkey));
+
+    X509 *base_cert = create_x509_with_custom_extension(pkey, 0);
+    ASSERT_NE(base_cert, nullptr);
+    int base_der_len = i2d_X509(base_cert, nullptr);
+    X509_free(base_cert);
+    ASSERT_GT(base_der_len, 0);
+
+    std::vector<size_t> ext_sizes = {
+        0, 1, 127, 128, 255, 256, 4096,
+        20000, 32767, 32768, 32769, 34816, 50000, 65535, 75000,
+    };
+    /* Sweep across the 16384-byte TLS record limit, 16709-byte CAT_SSL_BUFFER_SIZE,
+     * and 17408-byte default OpenSSL BIO pair capacity with fine steps. */
+    size_t sweep_start = (size_t) base_der_len + 600 < 16384 ? 16384 - (size_t) base_der_len - 600 : 14000;
+    size_t sweep_end = 17408 - (size_t) base_der_len + 400;
+    for (size_t sz = sweep_start; sz <= sweep_end; sz += 64) {
+        ext_sizes.push_back(sz);
+    }
+    /* Also probe +/-1 byte around the CAT_SSL_BUFFER_SIZE and 17408 BIO boundaries. */
+    for (size_t target : {(size_t) 16384, (size_t) CAT_SSL_BUFFER_SIZE, (size_t) 17408}) {
+        if (target > (size_t) base_der_len + 420) {
+            size_t center = target - (size_t) base_der_len - 420;
+            for (size_t delta = 0; delta <= 60; delta += 15) {
+                ext_sizes.push_back(center + delta - 1);
+                ext_sizes.push_back(center + delta);
+                ext_sizes.push_back(center + delta + 1);
+            }
+        }
+    }
+
+    const cat_ssl_protocols_t protocol_list[] = {
+        CAT_SSL_PROTOCOL_TLSv1_2,
+#ifdef TLS1_3_VERSION
+        CAT_SSL_PROTOCOL_TLSv1_3,
+#endif
+    };
+
+    for (cat_ssl_protocols_t proto : protocol_list) {
+        for (size_t ext_len : ext_sizes) {
+            X509 *cert = create_x509_with_custom_extension(pkey, ext_len);
+            ASSERT_NE(cert, nullptr) << "ext_len=" << ext_len;
+            DEFER(X509_free(cert));
+            custom_ext_cert_ctx_s cert_ctx = {pkey, cert};
+
+            cat_socket_t server, client, connection;
+            ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+            DEFER(cat_socket_close(&server));
+            ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+            ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+            ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+            DEFER(cat_socket_close(&client));
+            ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+                cat_socket_get_sock_port(&server)));
+
+            ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+            DEFER(cat_socket_close(&connection));
+            ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+            cat_socket_crypto_options_t server_options, client_options;
+            cat_socket_crypto_options_init(&server_options, cat_false);
+            server_options.protocols = proto;
+            server_options.no_ticket = cat_true;
+            server_options.context = &cert_ctx;
+            server_options.load_certificate = load_custom_ext_cert_callback;
+
+            cat_socket_crypto_options_init(&client_options, cat_true);
+            client_options.protocols = proto;
+            client_options.allow_self_signed = cat_true;
+            client_options.peer_name = "localhost";
+
+            wait_group wg;
+            cat_bool_t server_ready = cat_false;
+            co([&] {
+                wg++;
+                DEFER(wg--);
+                server_ready = cat_socket_enable_crypto_ex(&connection, &server_options, TEST_IO_TIMEOUT);
+                if (server_ready) {
+                    char req[2] = {};
+                    EXPECT_EQ(cat_socket_read_ex(&connection, req, sizeof(req), TEST_IO_TIMEOUT), 2);
+                    EXPECT_EQ(std::string(req, 2), "hi");
+                    EXPECT_TRUE(cat_socket_send_ex(&connection, CAT_STRL("ok"), TEST_IO_TIMEOUT));
+                }
+            });
+
+            cat_bool_t client_ready = cat_socket_enable_crypto_ex(&client, &client_options, TEST_IO_TIMEOUT);
+            ASSERT_TRUE(client_ready) << "proto=" << proto << " ext_len=" << ext_len;
+            ASSERT_TRUE(cat_socket_send_ex(&client, CAT_STRL("hi"), TEST_IO_TIMEOUT));
+            char buf[2] = {};
+            ASSERT_EQ(cat_socket_read_ex(&client, buf, sizeof(buf), TEST_IO_TIMEOUT), 2);
+            ASSERT_EQ(std::string(buf, 2), "ok");
+            ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+            ASSERT_TRUE(server_ready);
+        }
+    }
+
+    /* Also exercise the read-buffer -> BIO drain path: coalesce a ~25 KiB flight
+     * into one TCP write arriving into a 64 KiB handshake read_buffer (> 17 KiB BIO). */
+    X509 *big_cert = create_x509_with_custom_extension(pkey, 24000);
+    ASSERT_NE(big_cert, nullptr);
+    DEFER(X509_free(big_cert));
+    custom_ext_cert_ctx_s big_ctx = {pkey, big_cert};
+
+    cat_socket_t server, relay_listener, client;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    ASSERT_EQ(cat_socket_create(&relay_listener, CAT_SOCKET_TYPE_TCP4), &relay_listener);
+    DEFER(cat_socket_close(&relay_listener));
+    ASSERT_TRUE(cat_socket_bind_to(&relay_listener, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&relay_listener, TEST_SERVER_BACKLOG));
+
+    wait_group wg;
+    cat_bool_t server_ready = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_socket_t connection;
+        ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+        DEFER(cat_socket_close(&connection));
+        ASSERT_TRUE(cat_socket_accept_ex(&server, &connection, TEST_IO_TIMEOUT));
+
+        cat_socket_crypto_options_t server_options;
+        cat_socket_crypto_options_init(&server_options, cat_false);
+        server_options.protocols = CAT_SSL_PROTOCOL_TLSv1_2;
+        server_options.no_ticket = cat_true;
+        server_options.context = &big_ctx;
+        server_options.load_certificate = load_custom_ext_cert_callback;
+        server_ready = cat_socket_enable_crypto_ex(&connection, &server_options, TEST_IO_TIMEOUT);
+        if (server_ready) {
+            char req[2] = {};
+            EXPECT_EQ(cat_socket_read_ex(&connection, req, sizeof(req), TEST_IO_TIMEOUT), 2);
+            EXPECT_EQ(std::string(req, 2), "hi");
+            EXPECT_TRUE(cat_socket_send_ex(&connection, CAT_STRL("ok"), TEST_IO_TIMEOUT));
+        }
+    });
+
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_socket_t down, up;
+        ASSERT_EQ(cat_socket_create(&down, CAT_SOCKET_TYPE_TCP), &down);
+        DEFER(cat_socket_close(&down));
+        ASSERT_TRUE(cat_socket_accept_ex(&relay_listener, &down, TEST_IO_TIMEOUT));
+        ASSERT_EQ(cat_socket_create(&up, CAT_SOCKET_TYPE_TCP4), &up);
+        DEFER(cat_socket_close(&up));
+        ASSERT_TRUE(cat_socket_connect_to(&up, CAT_STRL(TEST_LISTEN_IPV4),
+            cat_socket_get_sock_port(&server)));
+
+        wait_group pump_wg;
+        co([&] {
+            pump_wg++;
+            DEFER(pump_wg--);
+            char buf[8192];
+            while (true) {
+                ssize_t n = cat_socket_recv_ex(&down, buf, sizeof(buf), TEST_IO_TIMEOUT);
+                if (n <= 0 || !cat_socket_send_ex(&up, buf, (size_t) n, TEST_IO_TIMEOUT)) {
+                    break;
+                }
+            }
+        });
+        std::string coalesced;
+        char buf[8192];
+        while (true) {
+            ssize_t n = cat_socket_recv_ex(&up, buf, sizeof(buf), 30);
+            if (n > 0) {
+                coalesced.append(buf, (size_t) n);
+                continue;
+            }
+            if (!coalesced.empty()) {
+                if (!cat_socket_send_ex(&down, coalesced.data(), coalesced.size(), TEST_IO_TIMEOUT)) {
+                    break;
+                }
+                coalesced.clear();
+            }
+            if (n == 0 || cat_get_last_error_code() != CAT_ETIMEDOUT) {
+                break;
+            }
+        }
+        pump_wg(TEST_IO_TIMEOUT);
+    });
+
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(cat_socket_close(&client));
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4),
+        cat_socket_get_sock_port(&relay_listener)));
+
+    size_t large_rbuf = 65536;
+    cat_socket_crypto_options_t client_options;
+    cat_socket_crypto_options_init(&client_options, cat_true);
+    client_options.protocols = CAT_SSL_PROTOCOL_TLSv1_2;
+    client_options.allow_self_signed = cat_true;
+    client_options.peer_name = "localhost";
+    client_options.before_handshake_callback = extend_handshake_read_buffer_callback;
+    client_options.before_handshake_callback_data = &large_rbuf;
+
+    cat_bool_t client_ready = cat_socket_enable_crypto_ex(&client, &client_options, TEST_IO_TIMEOUT);
+    if (client_ready) {
+        EXPECT_TRUE(cat_socket_send_ex(&client, CAT_STRL("hi"), TEST_IO_TIMEOUT));
+        char buf[2] = {};
+        EXPECT_EQ(cat_socket_read_ex(&client, buf, sizeof(buf), TEST_IO_TIMEOUT), 2);
+        EXPECT_EQ(std::string(buf, 2), "ok");
+    }
+    cat_socket_close(&client);
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(client_ready);
+    ASSERT_TRUE(server_ready);
+}
+
 #endif

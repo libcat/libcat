@@ -2599,8 +2599,18 @@ static cat_bool_t cat_socket_enable_crypto_impl(cat_socket_t *socket, const cat_
     }
 
     while (1) {
-        ssize_t n;
         cat_ssl_ret_t ssl_ret;
+
+        if (rbuffer->length > 0) {
+            int nwrite = cat_ssl_write_encrypted_bytes(ssl, rbuffer->value, rbuffer->length);
+            if (unlikely(nwrite == CAT_RET_ERROR)) {
+                goto _unrecoverable_error;
+            }
+            if (nwrite > 0) {
+                CAT_ASSERT(rbuffer->length >= (size_t) nwrite);
+                cat_buffer_truncate_from(rbuffer, (size_t) nwrite, rbuffer->length - (size_t) nwrite);
+            }
+        }
 
         ssl_ret = cat_ssl_handshake(ssl);
         if (unlikely(ssl_ret == CAT_SSL_RET_ERROR)) {
@@ -2608,53 +2618,43 @@ static cat_bool_t cat_socket_enable_crypto_impl(cat_socket_t *socket, const cat_
         }
         CAT_ASSERT(ssl_ret == CAT_SSL_RET_WANT_READ || ssl_ret == CAT_SSL_RET_WANT_WRITE || ssl_ret == CAT_SSL_RET_OK);
 
-        // get data to write
-        write_buffer_not_enough:
-        CAT_ASSERT(wbuffer->size >= wbuffer->length);
-        n = cat_ssl_read_encrypted_bytes(
-            ssl, wbuffer->value + wbuffer->length, wbuffer->size - wbuffer->length);
-        if (unlikely(n == CAT_RET_ERROR)) {
-            if (unlikely(cat_get_last_error_code() == CAT_ENOBUFS)) {
-                // extend the buffer and retry
-                // cat_buffer_extend will try by *2
-                cat_buffer_extend(wbuffer, wbuffer->size + 1);
-                CAT_ASSERT(wbuffer->size > 0);
-                // FIXME: any limit here ?
-                goto write_buffer_not_enough;
-            }
-            goto _unrecoverable_error;
-        }
-        wbuffer->length += n;
-
-        // wants to write, write it
-        if (wbuffer->length > 0) {
+        while (BIO_ctrl_pending(ssl->nbio) != 0) {
+            int n;
             cat_bool_t ret;
+            CAT_ASSERT(wbuffer->size >= wbuffer->length);
+            n = cat_ssl_read_encrypted_bytes(
+                ssl, wbuffer->value + wbuffer->length, wbuffer->size - wbuffer->length);
+            if (unlikely(n == CAT_RET_ERROR)) {
+                goto _unrecoverable_error;
+            }
+            if (n == CAT_RET_NONE) {
+                break;
+            }
+            wbuffer->length += (size_t) n;
+
             CAT_TIME_WAIT_START() {
                 ret = cat_socket_send_ex(socket, wbuffer->value, wbuffer->length, timeout);
             } CAT_TIME_WAIT_END(timeout);
             if (unlikely(!ret)) {
                 goto _unrecoverable_error;
-            } else {
-                // if success, all buffer is sent
-                wbuffer->length = 0;
             }
+            wbuffer->length = 0;
         }
 
         if (ssl_ret == CAT_SSL_RET_OK) {
-            // our write buffer is clean, we can break
             break;
         }
 
-        // wants to read, read it
         if (ssl_ret == CAT_SSL_RET_WANT_READ) {
-            ssize_t nread, nwrite;
+            ssize_t nread;
+            if (rbuffer->length > 0 && BIO_ctrl_get_write_guarantee(ssl->nbio) > 0) {
+                continue;
+            }
             CAT_ASSERT(rbuffer->size >= rbuffer->length);
             if (rbuffer->size - rbuffer->length == 0) {
-                // buffer is full, extend it
-                // cat_buffer_extend will try by *2
-                cat_buffer_extend(rbuffer, rbuffer->size + 1);
-                CAT_ASSERT(rbuffer->size > 0);
-                continue;
+                if (unlikely(!cat_buffer_extend(rbuffer, rbuffer->size + 1))) {
+                    goto _unrecoverable_error;
+                }
             }
             CAT_TIME_WAIT_START() {
                 nread = cat_socket_recv_ex(
@@ -2666,14 +2666,7 @@ static cat_bool_t cat_socket_enable_crypto_impl(cat_socket_t *socket, const cat_
                 }
                 goto _unrecoverable_error;
             }
-            rbuffer->length += nread;
-            nwrite = cat_ssl_write_encrypted_bytes(ssl, rbuffer->value, rbuffer->length);
-            if (unlikely(nwrite <= 0)) {
-                goto _unrecoverable_error;
-            }
-            CAT_ASSERT(rbuffer->length >= (size_t) nwrite);
-            // move the remaining data to the beginning of the buffer
-            cat_buffer_truncate_from(rbuffer, nwrite, rbuffer->length - nwrite);
+            rbuffer->length += (size_t) nread;
         }
     }
 
