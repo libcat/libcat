@@ -275,54 +275,109 @@ TEST(cat_time, delay_does_not_return_early)
     }
 }
 
-#ifdef CAT_OS_WIN
-
-/* A Windows process has no signal to forward, and uv_poll only accepts sockets,
- * so there is no descriptor to use as an interrupt source */
-TEST(cat_time, interruptible_waits_are_not_available)
-{
-    SKIP_IF_(true, "Interrupt sources are not available on Windows");
-}
-
-#else
-
+#ifndef CAT_OS_WIN
 #include <unistd.h>
+#endif
 
 namespace {
 
 /* The read end is the interrupt source, the write end stands in for the signal
  * handler that forwards the signal */
 struct time_interrupt_pipe_s {
-    int fds[2];
+    cat_os_socket_t fds[2];
     int write_count;
 
     time_interrupt_pipe_s()
     {
-        fds[0] = -1;
-        fds[1] = -1;
+        fds[0] = CAT_OS_INVALID_SOCKET;
+        fds[1] = CAT_OS_INVALID_SOCKET;
         write_count = 0;
     }
 
     ~time_interrupt_pipe_s()
     {
-        if (fds[0] >= 0) {
+        if (fds[0] != CAT_OS_INVALID_SOCKET) {
+#ifdef CAT_OS_WIN
+            closesocket(fds[0]);
+#else
             close(fds[0]);
+#endif
         }
-        if (fds[1] >= 0) {
+        if (fds[1] != CAT_OS_INVALID_SOCKET) {
+#ifdef CAT_OS_WIN
+            closesocket(fds[1]);
+#else
             close(fds[1]);
+#endif
         }
     }
 
     bool open()
     {
+#ifdef CAT_OS_WIN
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) {
+            return false;
+        }
+        struct sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        int addr_len = (int) sizeof(addr);
+        if (::bind(listener, reinterpret_cast<struct sockaddr *>(&addr), addr_len) != 0 ||
+            ::getsockname(listener, reinterpret_cast<struct sockaddr *>(&addr), &addr_len) != 0 ||
+            ::listen(listener, 1) != 0) {
+            closesocket(listener);
+            return false;
+        }
+        SOCKET writer = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (writer == INVALID_SOCKET) {
+            closesocket(listener);
+            return false;
+        }
+        if (::connect(writer, reinterpret_cast<struct sockaddr *>(&addr), addr_len) != 0) {
+            closesocket(writer);
+            closesocket(listener);
+            return false;
+        }
+        SOCKET reader = ::accept(listener, nullptr, nullptr);
+        closesocket(listener);
+        if (reader == INVALID_SOCKET) {
+            closesocket(writer);
+            return false;
+        }
+        u_long nonblock = 1;
+        BOOL nodelay = TRUE;
+        if (ioctlsocket(reader, FIONBIO, &nonblock) != 0 ||
+            setsockopt(writer, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay)) != 0) {
+            closesocket(reader);
+            closesocket(writer);
+            return false;
+        }
+        fds[0] = reader;
+        fds[1] = writer;
+        return true;
+#else
         return pipe(fds) == 0;
+#endif
     }
 
     bool write_byte()
     {
+#ifdef CAT_OS_WIN
+        if (send(fds[1], "!", 1, 0) != 1) {
+            return false;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fds[0], &rfds);
+        struct timeval tv = {0, 10000};
+        (void) ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
         if (write(fds[1], "!", 1) != 1) {
             return false;
         }
+#endif
         write_count++;
         return true;
     }
@@ -538,8 +593,6 @@ TEST(cat_time, a_signal_after_the_timeout_does_not_report_eintr)
     ASSERT_EQ(cat_time_delay(60), CAT_RET_OK);
     ASSERT_EQ(pipe.write_count, 1);
 }
-
-#endif /* CAT_OS_WIN */
 
 namespace {
 

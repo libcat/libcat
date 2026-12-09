@@ -24,18 +24,9 @@
 #include "cat_thread.h"
 #endif
 
-#ifdef CAT_OS_WIN
-
-/* A Windows process has no signal to forward, and uv_poll only accepts
- * sockets, so there is no descriptor to use as an interrupt source */
-TEST(cat_interrupt, source_is_not_available)
-{
-    SKIP_IF_(true, "Interrupt sources are not available on Windows");
-}
-
-#else
-
+#ifndef CAT_OS_WIN
 #include <unistd.h>
+#endif
 
 namespace {
 
@@ -83,32 +74,104 @@ void interrupt_probe_unregister(interrupt_probe_s *probe)
 }
 
 struct interrupt_pipe_s {
-    int fds[2];
+    cat_os_socket_t fds[2];
 
     interrupt_pipe_s()
     {
-        fds[0] = -1;
-        fds[1] = -1;
+        fds[0] = CAT_OS_INVALID_SOCKET;
+        fds[1] = CAT_OS_INVALID_SOCKET;
     }
 
     ~interrupt_pipe_s()
     {
-        if (fds[0] >= 0) {
-            close(fds[0]);
+        close_fd(&fds[0]);
+        close_fd(&fds[1]);
+    }
+
+    static bool close_fd(cat_os_socket_t *fd)
+    {
+        if (*fd == CAT_OS_INVALID_SOCKET) {
+            return true;
         }
-        if (fds[1] >= 0) {
-            close(fds[1]);
-        }
+        cat_os_socket_t target = *fd;
+        *fd = CAT_OS_INVALID_SOCKET;
+#ifdef CAT_OS_WIN
+        return closesocket(target) == 0;
+#else
+        return close(target) == 0;
+#endif
+    }
+
+    bool close_writer()
+    {
+        return close_fd(&fds[1]);
     }
 
     bool open()
     {
+#ifdef CAT_OS_WIN
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) {
+            return false;
+        }
+        struct sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        int addr_len = (int) sizeof(addr);
+        if (::bind(listener, reinterpret_cast<struct sockaddr *>(&addr), addr_len) != 0 ||
+            ::getsockname(listener, reinterpret_cast<struct sockaddr *>(&addr), &addr_len) != 0 ||
+            ::listen(listener, 1) != 0) {
+            closesocket(listener);
+            return false;
+        }
+        SOCKET writer = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (writer == INVALID_SOCKET) {
+            closesocket(listener);
+            return false;
+        }
+        if (::connect(writer, reinterpret_cast<struct sockaddr *>(&addr), addr_len) != 0) {
+            closesocket(writer);
+            closesocket(listener);
+            return false;
+        }
+        SOCKET reader = ::accept(listener, nullptr, nullptr);
+        closesocket(listener);
+        if (reader == INVALID_SOCKET) {
+            closesocket(writer);
+            return false;
+        }
+        u_long nonblock = 1;
+        BOOL nodelay = TRUE;
+        if (ioctlsocket(reader, FIONBIO, &nonblock) != 0 ||
+            setsockopt(writer, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay)) != 0) {
+            closesocket(reader);
+            closesocket(writer);
+            return false;
+        }
+        fds[0] = reader;
+        fds[1] = writer;
+        return true;
+#else
         return pipe(fds) == 0;
+#endif
     }
 
     bool write_byte()
     {
+#ifdef CAT_OS_WIN
+        if (send(fds[1], "!", 1, 0) != 1) {
+            return false;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fds[0], &rfds);
+        struct timeval tv = {0, 10000};
+        (void) ::select(0, &rfds, nullptr, nullptr, &tv);
+        return true;
+#else
         return write(fds[1], "!", 1) == 1;
+#endif
     }
 };
 
@@ -206,8 +269,7 @@ TEST(cat_interrupt, a_closed_writer_stops_the_source)
 
     /* The read end reports end of file and stays readable, so the source has to
      * stop instead of waking the waiters in every loop round */
-    ASSERT_EQ(close(pipe.fds[1]), 0);
-    pipe.fds[1] = -1;
+    ASSERT_TRUE(pipe.close_writer());
     ASSERT_EQ(cat_time_delay(10), CAT_RET_OK);
 
     interrupt_probe_s probe;
@@ -296,7 +358,7 @@ TEST(cat_interrupt, a_wake_can_set_a_new_source)
 {
     struct row_s {
         cat_interrupt_waiter_t waiter;
-        int new_fd;
+        cat_os_socket_t new_fd;
         cat_bool_t rearms;
         int wake_count;
     };
@@ -323,8 +385,7 @@ TEST(cat_interrupt, a_wake_can_set_a_new_source)
     cat_interrupt_waiter_register(&row->waiter);
 
     /* closing the writer makes the read end report end of file */
-    ASSERT_EQ(close(closed_source.fds[1]), 0);
-    closed_source.fds[1] = -1;
+    ASSERT_TRUE(closed_source.close_writer());
     ASSERT_EQ(cat_time_delay(10), CAT_RET_OK);
     ASSERT_EQ(row->wake_count, 1);
 
@@ -367,6 +428,7 @@ TEST(cat_interrupt, a_refused_replacement_keeps_the_working_source)
     cat_interrupt_source_clear();
 }
 
+#ifndef CAT_OS_WIN
 namespace {
 struct reused_watch_s {
     uv_poll_t watcher;
@@ -434,6 +496,7 @@ TEST(cat_interrupt, a_retired_source_does_not_disturb_a_reused_descriptor)
     ASSERT_EQ(cat_time_delay(50), CAT_RET_OK);
     ASSERT_EQ(hits_of(watch), 1);
 }
+#endif
 
 /* A wait that owns no handle would let the loop return before the source fires.
  * The watcher keeps the loop alive while a waiter depends on it */
@@ -494,10 +557,15 @@ TEST(cat_interrupt, a_byte_from_an_idle_round_does_not_end_the_next_wait)
 
     cat_interrupt_waiter_register(&row->waiter);
     ASSERT_EQ(cat_time_delay(50), CAT_RET_OK);
-    cat_interrupt_waiter_unregister(&row->waiter);
 
     /* the wait ran to its end instead of returning at once */
     ASSERT_EQ(row->wake_count, 0);
+
+    /* the watcher stays armed for a byte that arrives after registration */
+    ASSERT_TRUE(pipe.write_byte());
+    ASSERT_EQ(cat_time_delay(20), CAT_RET_OK);
+    ASSERT_EQ(row->wake_count, 1);
+    cat_interrupt_waiter_unregister(&row->waiter);
 }
 
 /* A byte that arrives while a waiter is registered belongs to that waiter.
@@ -759,14 +827,10 @@ TEST(cat_interrupt, a_runtime_with_a_source_shuts_down)
 #if defined(CAT_THREAD_SAFE)
 TEST(cat_interrupt, a_leaving_waiter_keeps_the_poll_for_the_others)
 {
-    int fds[2];
-    ASSERT_EQ(pipe(fds), 0);
-    ASSERT_TRUE(cat_interrupt_source_set(fds[0]));
-    DEFER({
-        cat_interrupt_source_clear();
-        close(fds[0]);
-        close(fds[1]);
-    });
+    interrupt_pipe_s pipe;
+    ASSERT_TRUE(pipe.open());
+    ASSERT_TRUE(cat_interrupt_source_set(pipe.fds[0]));
+    DEFER(cat_interrupt_source_clear());
 
     cat_bool_t long_woke = cat_true;
     cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
@@ -787,10 +851,9 @@ TEST(cat_interrupt, a_leaving_waiter_keeps_the_poll_for_the_others)
     /* an outside writer, so the loop has nothing of its own to stay alive for */
     cat_thread_t writer = {};
     ASSERT_TRUE(cat_thread_create(&writer, [](cat_data_t *data) {
-        int fd = *static_cast<int *>(data);
         cat_sys_usleep(100 * 1000);
-        (void) write(fd, "x", 1);
-    }, &fds[1]));
+        (void) static_cast<interrupt_pipe_s *>(data)->write_byte();
+    }, &pipe));
     DEFER(cat_thread_join(&writer, TEST_IO_TIMEOUT));
 
     ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
@@ -799,26 +862,18 @@ TEST(cat_interrupt, a_leaving_waiter_keeps_the_poll_for_the_others)
 }
 #endif /* CAT_THREAD_SAFE */
 
-#endif /* CAT_OS_WIN */
-
 
 /* A source that is replaced while a waiter depends on it must keep the loop
  * alive, or the waiter never sees the new source. */
-#if defined(CAT_THREAD_SAFE) && !defined(CAT_OS_WIN)
+#if defined(CAT_THREAD_SAFE)
 TEST(cat_interrupt, replacing_the_source_keeps_the_poll_referenced)
 {
-    int first[2];
-    int second[2];
-    ASSERT_EQ(pipe(first), 0);
-    ASSERT_EQ(pipe(second), 0);
-    ASSERT_TRUE(cat_interrupt_source_set(first[0]));
-    DEFER({
-        cat_interrupt_source_clear();
-        close(first[0]);
-        close(first[1]);
-        close(second[0]);
-        close(second[1]);
-    });
+    interrupt_pipe_s first;
+    interrupt_pipe_s second;
+    ASSERT_TRUE(first.open());
+    ASSERT_TRUE(second.open());
+    ASSERT_TRUE(cat_interrupt_source_set(first.fds[0]));
+    DEFER(cat_interrupt_source_clear());
 
     cat_bool_t woke = cat_true;
     cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
@@ -828,15 +883,14 @@ TEST(cat_interrupt, replacing_the_source_keeps_the_poll_referenced)
     }, &woke);
 
     /* replace the watched source while the waiter is parked */
-    ASSERT_TRUE(cat_interrupt_source_set(second[0]));
+    ASSERT_TRUE(cat_interrupt_source_set(second.fds[0]));
 
     /* an outside writer, so the loop has no handle of its own to stay alive for */
     cat_thread_t writer = {};
     ASSERT_TRUE(cat_thread_create(&writer, [](void *data) {
-        int fd = *static_cast<int *>(data);
         cat_sys_usleep(100 * 1000);
-        (void) write(fd, "x", 1);
-    }, &second[1]));
+        (void) static_cast<interrupt_pipe_s *>(data)->write_byte();
+    }, &second));
     DEFER(cat_thread_join(&writer, TEST_IO_TIMEOUT));
 
     ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));

@@ -26,11 +26,12 @@
 #include <io.h>
 #endif
 
+/* cat_api.h does not aggregate the interrupt header yet */
+#include "cat_interrupt.h"
+
 #ifdef CAT_OS_UNIX_LIKE
 #include <sys/resource.h>
 #include <unistd.h>
-/* cat_api.h does not aggregate the interrupt header yet */
-#include "cat_interrupt.h"
 #endif
 
 #ifdef CAT_OS_LINUX
@@ -751,43 +752,123 @@ TEST(cat_poll, empty_events_does_not_report_readability)
     ASSERT_EQ(descriptor.revents, POLLNONE);
 }
 
-#ifndef CAT_OS_WIN
-
 namespace {
 
 /* The read end is the interrupt source, the write end stands in for the signal
  * handler that forwards a signal */
 struct poll_pipe_s {
-    int fds[2];
+    cat_os_socket_t fds[2];
     int write_count;
 
     poll_pipe_s()
     {
-        fds[0] = -1;
-        fds[1] = -1;
+        fds[0] = CAT_OS_INVALID_SOCKET;
+        fds[1] = CAT_OS_INVALID_SOCKET;
         write_count = 0;
     }
 
     ~poll_pipe_s()
     {
-        if (fds[0] >= 0) {
+        if (fds[0] != CAT_OS_INVALID_SOCKET) {
+#ifdef CAT_OS_WIN
+            closesocket(fds[0]);
+#else
             close(fds[0]);
+#endif
         }
-        if (fds[1] >= 0) {
+        if (fds[1] != CAT_OS_INVALID_SOCKET) {
+#ifdef CAT_OS_WIN
+            closesocket(fds[1]);
+#else
             close(fds[1]);
+#endif
         }
     }
 
     bool open()
     {
+#ifdef CAT_OS_WIN
+        SOCKET listener = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (listener == INVALID_SOCKET) {
+            return false;
+        }
+        struct sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        addr.sin_port = 0;
+        int addr_len = (int) sizeof(addr);
+        if (::bind(listener, reinterpret_cast<struct sockaddr *>(&addr), addr_len) != 0 ||
+            ::getsockname(listener, reinterpret_cast<struct sockaddr *>(&addr), &addr_len) != 0 ||
+            ::listen(listener, 1) != 0) {
+            closesocket(listener);
+            return false;
+        }
+        SOCKET writer = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (writer == INVALID_SOCKET) {
+            closesocket(listener);
+            return false;
+        }
+        if (::connect(writer, reinterpret_cast<struct sockaddr *>(&addr), addr_len) != 0) {
+            closesocket(writer);
+            closesocket(listener);
+            return false;
+        }
+        SOCKET reader = ::accept(listener, nullptr, nullptr);
+        closesocket(listener);
+        if (reader == INVALID_SOCKET) {
+            closesocket(writer);
+            return false;
+        }
+        u_long nonblock = 1;
+        BOOL nodelay = TRUE;
+        if (ioctlsocket(reader, FIONBIO, &nonblock) != 0 ||
+            setsockopt(writer, IPPROTO_TCP, TCP_NODELAY, reinterpret_cast<const char *>(&nodelay), sizeof(nodelay)) != 0) {
+            closesocket(reader);
+            closesocket(writer);
+            return false;
+        }
+        fds[0] = reader;
+        fds[1] = writer;
+        return true;
+#else
         return pipe(fds) == 0;
+#endif
+    }
+
+    static ssize_t write_one(cat_os_socket_t fd, char ch)
+    {
+#ifdef CAT_OS_WIN
+        return send(fd, &ch, 1, 0);
+#else
+        return write(fd, &ch, 1);
+#endif
+    }
+
+    static ssize_t read_one(cat_os_socket_t fd, char *ch)
+    {
+#ifdef CAT_OS_WIN
+        return recv(fd, ch, 1, 0);
+#else
+        return read(fd, ch, 1);
+#endif
     }
 
     bool write_byte()
     {
+#ifdef CAT_OS_WIN
+        if (send(fds[1], "!", 1, 0) != 1) {
+            return false;
+        }
+        fd_set rfds;
+        FD_ZERO(&rfds);
+        FD_SET(fds[0], &rfds);
+        struct timeval tv = {0, 10000};
+        (void) ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
         if (write(fds[1], "!", 1) != 1) {
             return false;
         }
+#endif
         write_count++;
         return true;
     }
@@ -805,7 +886,7 @@ void poll_interrupt_write(cat_time_timeout_t *timer, cat_data_t *data)
 
 struct poll_interrupt_ready_s {
     poll_pipe_s *signal;
-    int ready_fd;
+    cat_os_socket_t ready_fd;
 };
 
 /* A signal and a readiness in one round: poll(2) reports only the interrupt and
@@ -816,7 +897,7 @@ void poll_interrupt_write_ready(cat_time_timeout_t *timer, cat_data_t *data)
 
     (void) timer;
     ASSERT_TRUE(ctx->signal->write_byte());
-    ASSERT_EQ(write(ctx->ready_fd, "r", 1), 1);
+    ASSERT_EQ(poll_pipe_s::write_one(ctx->ready_fd, 'r'), 1);
 }
 
 } // namespace
@@ -897,7 +978,7 @@ TEST(cat_poll, interrupt_drops_the_ready_events_of_the_round)
     ASSERT_EQ(cat_poll(&descriptor, 1, 1000), 1);
     ASSERT_EQ(descriptor.revents, POLLIN);
     char byte = 0;
-    ASSERT_EQ(read(ready.fds[0], &byte, 1), 1);
+    ASSERT_EQ(poll_pipe_s::read_one(ready.fds[0], &byte), 1);
     ASSERT_EQ(byte, 'r');
 }
 
@@ -1108,7 +1189,7 @@ TEST(cat_poll, one_reports_a_hangup_for_an_empty_request)
 }
 #endif
 
-
+#ifndef CAT_OS_WIN
 TEST(cat_poll, udg_io_survives_repeated_interrupts)
 {
     poll_pipe_s signal;

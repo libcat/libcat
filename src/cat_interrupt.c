@@ -26,15 +26,17 @@ static void cat_interrupt_poll_free_callback(uv_handle_t *handle)
 
 typedef enum cat_interrupt_drain_ret_e {
     CAT_INTERRUPT_DRAINED = 0,
-    CAT_INTERRUPT_DRAIN_FAILED = 1,
+    CAT_INTERRUPT_DRAIN_EMPTY = 1,
+    CAT_INTERRUPT_DRAIN_FAILED = 2,
     /* the writer closed its end, so the descriptor stays readable and the
      * watcher has to stop instead of waking every round */
-    CAT_INTERRUPT_DRAIN_EOF = 2,
+    CAT_INTERRUPT_DRAIN_EOF = 3,
 } cat_interrupt_drain_ret_t;
 
 static cat_interrupt_drain_ret_t cat_interrupt_drain(cat_os_socket_t fd)
 {
     char buffer[64];
+    cat_bool_t saw_data = cat_false;
 
     for (;;) {
         ssize_t nread;
@@ -46,6 +48,7 @@ static cat_interrupt_drain_ret_t cat_interrupt_drain(cat_os_socket_t fd)
         nread = read(fd, buffer, sizeof(buffer));
 #endif
         if (nread > 0) {
+            saw_data = cat_true;
             continue;
         }
         if (nread == 0) {
@@ -59,7 +62,7 @@ static cat_interrupt_drain_ret_t cat_interrupt_drain(cat_os_socket_t fd)
 #else
         if (cat_sys_errno == EAGAIN || cat_sys_errno == EWOULDBLOCK) {
 #endif
-            return CAT_INTERRUPT_DRAINED;
+            return saw_data ? CAT_INTERRUPT_DRAINED : CAT_INTERRUPT_DRAIN_EMPTY;
         }
         return CAT_INTERRUPT_DRAIN_FAILED;
     }
@@ -150,6 +153,11 @@ static void cat_interrupt_poll_callback(uv_poll_t *handle, int status, int event
     }
 
     drain_ret = cat_interrupt_drain(CAT_EVENT_G(interrupt_fd));
+    if (drain_ret == CAT_INTERRUPT_DRAIN_EMPTY) {
+        /* A stale byte drained before the wait started can still deliver an
+         * earlier IOCP or spurious readiness completion; ignore it. */
+        return;
+    }
     if (unlikely(drain_ret == CAT_INTERRUPT_DRAIN_FAILED)) {
         /* The descriptor can not be drained, so its readiness would wake this
          * callback again in every following round */
