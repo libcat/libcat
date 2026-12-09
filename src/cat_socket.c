@@ -688,6 +688,7 @@ RB_GENERATE_STATIC(cat_socket_internal_tree_s,
 
 static cat_always_inline cat_timeout_t cat_socket_internal_get_dns_timeout(const cat_socket_internal_t *socket_i);
 static cat_always_inline cat_sa_family_t cat_socket_internal_get_af(const cat_socket_internal_t *socket_i);
+static int cat_socket_internal_getname(const cat_socket_internal_t *socket_i, cat_sockaddr_t *address, cat_socklen_t *address_length, cat_bool_t is_peer);
 static const cat_sockaddr_info_t *cat_socket_internal_getname_fast(cat_socket_internal_t *socket_i, cat_bool_t is_peer, int *error_ptr);
 
 #ifdef CAT_ENABLE_DEBUG_LOG
@@ -1101,17 +1102,28 @@ static cat_always_inline void cat_socket_internal_on_manual_open(cat_socket_inte
         address_info = cat_socket_internal_getname_fast(socket_i, cat_true, NULL);
         if (address_info != NULL) {
             af = address_info->address.common.sa_family;
-        }
+        } else {
 #ifdef SO_DOMAIN
-        else {
-            cat_socklen_t option_len;
-            cat_sa_family_t _af;
-            option_len = sizeof(af);
-            if (getsockopt(cat_socket_internal_get_fd_fast(socket_i), SOL_SOCKET, SO_DOMAIN, &_af, &option_len) == 0) {
-                af = _af;
+            int domain;
+            cat_socklen_t option_len = sizeof(domain);
+            if (getsockopt(cat_socket_internal_get_fd_fast(socket_i), SOL_SOCKET, SO_DOMAIN, (char *) &domain, &option_len) == 0) {
+                af = (cat_sa_family_t) domain;
+            }
+#elif defined(CAT_OS_WIN) && defined(SO_PROTOCOL_INFOW)
+            WSAPROTOCOL_INFOW protocol_info;
+            cat_socklen_t option_len = sizeof(protocol_info);
+            if (getsockopt(cat_socket_internal_get_fd_fast(socket_i), SOL_SOCKET, SO_PROTOCOL_INFOW, (char *) &protocol_info, &option_len) == 0) {
+                af = (cat_sa_family_t) protocol_info.iAddressFamily;
+            }
+#endif
+            if (af == AF_UNSPEC) {
+                cat_sockaddr_union_t local_address;
+                cat_socklen_t local_length = sizeof(local_address);
+                if (cat_socket_internal_getname(socket_i, &local_address.common, &local_length, cat_false) == 0) {
+                    af = local_address.common.sa_family;
+                }
             }
         }
-#endif
     }
     cat_socket_internal_on_open(socket_i, af);
 

@@ -622,3 +622,32 @@ TEST(cat_socket, a_short_af_local_address_is_rejected_for_udp)
         (const cat_sockaddr_t *) addr, short_length);
     ASSERT_EQ(result, CAT_EINVAL);
 }
+
+TEST(cat_socket, open_unconnected_os_socket_detects_family)
+{
+    cat_socket_t server;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    cat_os_socket_t raw_v4 = ::socket(AF_INET, SOCK_STREAM, 0);
+    ASSERT_NE(raw_v4, CAT_OS_INVALID_SOCKET);
+    cat_socket_t wrapped_v4;
+    ASSERT_EQ(cat_socket_create(&wrapped_v4, CAT_SOCKET_TYPE_TCP), &wrapped_v4);
+    DEFER(cat_socket_close(&wrapped_v4));
+    ASSERT_TRUE(cat_socket_open_os_socket(&wrapped_v4, raw_v4));
+    ASSERT_EQ(cat_socket_get_af(&wrapped_v4), AF_INET);
+    ASSERT_FALSE(cat_socket_is_established(&wrapped_v4));
+    ASSERT_TRUE(cat_socket_connect_to(&wrapped_v4, CAT_STRL(TEST_LISTEN_IPV4), cat_socket_get_sock_port(&server)));
+    ASSERT_GT(cat_socket_get_sock_port(&wrapped_v4), 0);
+
+    cat_os_socket_t raw_v6 = ::socket(AF_INET6, SOCK_DGRAM, 0);
+    if (raw_v6 != CAT_OS_INVALID_SOCKET) {
+        cat_socket_t wrapped_v6;
+        ASSERT_EQ(cat_socket_create(&wrapped_v6, CAT_SOCKET_TYPE_UDP), &wrapped_v6);
+        DEFER(cat_socket_close(&wrapped_v6));
+        ASSERT_TRUE(cat_socket_open_os_socket(&wrapped_v6, raw_v6));
+        ASSERT_EQ(cat_socket_get_af(&wrapped_v6), AF_INET6);
+    }
+}
