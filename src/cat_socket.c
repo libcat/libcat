@@ -525,8 +525,19 @@ static cat_never_inline const char *cat_socket_get_error_from_flags(cat_errno_t 
             _failure; \
         })
 
+static cat_always_inline cat_socket_io_flags_t cat_socket_internal_get_io_flags(const cat_socket_internal_t *socket_i)
+{
+#ifdef CAT_SSL
+    if (socket_i->ssl != NULL && !(socket_i->io_flags & ~CAT_SOCKET_IO_FLAG_RDWR) &&
+        socket_i->context.io.read.owner != NULL) {
+        return socket_i->io_flags | CAT_SOCKET_IO_FLAG_READ;
+    }
+#endif
+    return socket_i->io_flags;
+}
+
 #define CAT_SOCKET_INTERNAL_CHECK_IO_SILENT(_socket, _socket_i, _io_flags, _failure) do { \
-    if (unlikely(_socket_i->io_flags & _io_flags)) { \
+    if (unlikely(cat_socket_internal_get_io_flags(_socket_i) & (_io_flags))) { \
         cat_errno_t error = CAT_ELOCKED; \
         _failure; \
     } \
@@ -540,7 +551,7 @@ static cat_never_inline const char *cat_socket_get_error_from_flags(cat_errno_t 
     CAT_SOCKET_INTERNAL_CHECK_IO_SILENT(_socket, _socket_i, _io_flags, { \
         cat_update_last_error( \
             error, "Socket is %s now, unable to %s", \
-            cat_socket_io_state_naming(_socket_i->io_flags), \
+            cat_socket_io_state_naming(cat_socket_internal_get_io_flags(_socket_i)), \
             cat_socket_io_state_name(_io_flags) \
         ); \
         _failure; \
@@ -670,6 +681,8 @@ static CAT_COLD void cat_socket_internal_unrecoverable_io_error(cat_socket_inter
 static void cat_socket_close_callback(uv_handle_t *handle);
 #ifdef CAT_SSL
 static cat_always_inline void cat_socket_internal_ssl_recoverability_check(cat_socket_internal_t *socket_i);
+static cat_bool_t cat_socket_internal_ssl_flush_control(
+    cat_socket_internal_t *socket_i, cat_timeout_t timeout, cat_bool_t blocked);
 static cat_bool_t cat_socket_internal_write_raw(
     cat_socket_internal_t *socket_i,
     const cat_socket_write_vector_t *vector, unsigned int vector_count,
@@ -2137,7 +2150,12 @@ static cat_bool_t cat_socket_connect_impl(cat_socket_t *socket, const cat_sockad
     CAT_SOCKET_INTERNAL_GETTER_WITH_IO(socket, socket_i, CAT_SOCKET_IO_FLAG_CONNECT, return cat_false);
     CAT_SOCKET_INTERNAL_ESTABLISHED_ONCE(socket_i, return cat_false);
 
-    return cat_socket_internal_connect(socket_i, address, address_length, timeout, is_try);
+    socket_i->context.connect.owner = socket;
+    cat_bool_t ret = cat_socket_internal_connect(socket_i, address, address_length, timeout, is_try);
+    if (socket->internal != NULL) {
+        socket->internal->context.connect.owner = NULL;
+    }
+    return ret;
 }
 
 static cat_bool_t cat_socket_connect_to_impl(cat_socket_t *socket, const char *name, size_t name_length, int port, cat_timeout_t timeout, cat_bool_t is_try)
@@ -2149,25 +2167,30 @@ static cat_bool_t cat_socket_connect_to_impl(cat_socket_t *socket, const char *n
         return cat_false;
     }
 
+    cat_bool_t ret = cat_false;
+    /* record the handle for every wait this connect can park on, including DNS */
+    socket_i->context.connect.owner = socket;
+
     /* address can be NULL if it's UDP */
     if (name_length == 0 && ((socket_i->type & CAT_SOCKET_TYPE_UDP) == CAT_SOCKET_TYPE_UDP)) {
-        return cat_socket_internal_connect(socket_i, NULL, 0, timeout, is_try);
+        ret = cat_socket_internal_connect(socket_i, NULL, 0, timeout, is_try);
+        goto _out;
     }
 
     /* otherwise we resolve address */
     cat_sa_family_t af = cat_socket_internal_get_af(socket_i);
     cat_sockaddr_info_t address_info;
-    cat_bool_t ret = cat_false;
     int error;
     address_info.length = sizeof(address_info.address);
     address_info.address.common.sa_family = af;
     error = cat_sockaddr__getbyname(&address_info.address.common, &address_info.length, name, name_length, port);
     if (error == 0) {
-        return cat_socket_internal_connect(socket_i, &address_info.address.common, address_info.length, timeout, is_try);
+        ret = cat_socket_internal_connect(socket_i, &address_info.address.common, address_info.length, timeout, is_try);
+        goto _out;
     }
     if (unlikely(error != CAT_EINVAL)) {
         cat_update_last_error_with_reason(error, "Socket connect failed, reason: Socket get address by name failed");
-        return cat_false;
+        goto _out;
     }
 
     /* the input addr name is a domain name, do a ns look-up */
@@ -2191,7 +2214,7 @@ static cat_bool_t cat_socket_connect_to_impl(cat_socket_t *socket, const char *n
     socket_i->context.connect.coroutine = NULL;
     if (unlikely(responses == NULL)) {
         cat_update_last_error_with_previous("Socket connect failed");
-        return cat_false;
+        goto _out;
     }
     /* Try to connect to all address results until successful */
     cat_sa_family_t last_af = responses->ai_addr->sa_family;
@@ -2224,6 +2247,7 @@ static cat_bool_t cat_socket_connect_to_impl(cat_socket_t *socket, const char *n
                 break;
             }
             socket_i = socket->internal;
+            socket_i->context.connect.owner = socket;
         }
         ret = cat_socket_internal_connect(
             socket_i,
@@ -2243,6 +2267,11 @@ static cat_bool_t cat_socket_connect_to_impl(cat_socket_t *socket, const char *n
         socket_i->ssl_peer_name = cat_strndup(name, name_length);
     }
 #endif
+
+_out:
+    if (socket->internal != NULL) {
+        socket->internal->context.connect.owner = NULL;
+    }
 
     return ret;
 }
@@ -2267,14 +2296,7 @@ CAT_API cat_bool_t cat_socket_connect_ex(cat_socket_t *socket, const cat_sockadd
             socket->id, (int) name_length, name, port, timeout);
     });
 
-    /* record the handle for every wait this connect can park on, including DNS */
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = socket;
-    }
     cat_bool_t ret = cat_socket_connect_impl(socket, address, address_length, timeout, cat_false);
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = NULL;
-    }
 
     CAT_LOG_DEBUG_VA(SOCKET, {
         CAT_LOG_DEBUG_D(SOCKET, "connect(" CAT_SOCKET_ID_FMT ", \"%.*s\", %d, " CAT_TIMEOUT_FMT ") = " CAT_LOG_BOOL_RET_FMT,
@@ -2295,13 +2317,7 @@ CAT_API cat_bool_t cat_socket_connect_to_ex(cat_socket_t *socket, const char *na
     CAT_LOG_DEBUG(SOCKET, "connect_to(" CAT_SOCKET_ID_FMT ", \"%.*s\", %d, " CAT_TIMEOUT_FMT ") = " CAT_LOG_UNFINISHED_STR,
         socket->id, (int) name_length, name, port, timeout);
 
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = socket;
-    }
     cat_bool_t ret = cat_socket_connect_to_impl(socket, name, name_length, port, timeout, cat_false);
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = NULL;
-    }
 
     CAT_LOG_DEBUG(SOCKET, "connect_to(" CAT_SOCKET_ID_FMT ", \"%.*s\", %d, " CAT_TIMEOUT_FMT ") = " CAT_LOG_BOOL_RET_FMT,
         socket->id, (int) name_length, name, port, timeout, CAT_LOG_BOOL_RET_C(ret));
@@ -2325,13 +2341,7 @@ CAT_API cat_bool_t cat_socket_try_connect(cat_socket_t *socket, const cat_sockad
             socket->id, (int) name_length, name, port);
     });
 
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = socket;
-    }
     cat_bool_t ret = cat_socket_connect_impl(socket, address, address_length, CAT_TIMEOUT_INVALID, cat_true);
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = NULL;
-    }
 
     CAT_LOG_DEBUG_VA(SOCKET, {
         CAT_LOG_DEBUG_D(SOCKET, "try_connect_to(" CAT_SOCKET_ID_FMT ", \"%.*s\", %d) = " CAT_LOG_BOOL_RET_FMT,
@@ -2346,13 +2356,7 @@ CAT_API cat_bool_t cat_socket_try_connect_to(cat_socket_t *socket, const char *n
     CAT_LOG_DEBUG(SOCKET, "try_connect(" CAT_SOCKET_ID_FMT ", \"%.*s\", %d) = " CAT_LOG_UNFINISHED_STR,
         socket->id, (int) name_length, name, port);
 
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = socket;
-    }
     cat_bool_t ret = cat_socket_connect_to_impl(socket, name, name_length, port, CAT_TIMEOUT_INVALID, cat_true);
-    if (socket->internal != NULL) {
-        socket->internal->context.connect.owner = NULL;
-    }
 
     CAT_LOG_DEBUG(SOCKET, "try_connect(" CAT_SOCKET_ID_FMT ", \"%.*s\", %d) = " CAT_LOG_BOOL_RET_FMT,
         socket->id, (int) name_length, name, port, CAT_LOG_BOOL_RET_C(ret));
@@ -2702,11 +2706,39 @@ CAT_API cat_bool_t cat_socket_enable_crypto(cat_socket_t *socket, const cat_sock
 CAT_API cat_bool_t cat_socket_resume_renegotiation(cat_socket_t *socket, cat_bool_t allow)
 {
     CAT_SOCKET_INTERNAL_GETTER(socket, socket_i, return cat_false);
-    if (socket_i->ssl == NULL) {
+    cat_ssl_t *ssl = socket_i->ssl;
+    if (ssl == NULL) {
         cat_update_last_error(CAT_EINVAL, "Socket is not encrypted");
         return cat_false;
     }
-    return cat_ssl_resume_renegotiation(socket_i->ssl, allow);
+    if (!cat_ssl_resume_renegotiation(ssl, allow)) {
+        return cat_false;
+    }
+    if (allow) {
+        while (1) {
+            cat_bool_t had_control_data = BIO_ctrl_pending(ssl->nbio) != 0;
+            if (!cat_socket_internal_ssl_flush_control(socket_i, 0, cat_false)) {
+                cat_socket_internal_unrecoverable_io_error(socket_i);
+                return cat_false;
+            }
+            if (!had_control_data || !SSL_in_init(ssl->connection)) {
+                break;
+            }
+            cat_ssl_ret_t ret = cat_ssl_handshake(ssl);
+            if (unlikely(ret == CAT_SSL_RET_ERROR)) {
+                cat_socket_internal_unrecoverable_io_error(socket_i);
+                return cat_false;
+            }
+            if (ret == CAT_SSL_RET_WANT_READ) {
+                if (!cat_socket_internal_ssl_flush_control(socket_i, 0, cat_false)) {
+                    cat_socket_internal_unrecoverable_io_error(socket_i);
+                    return cat_false;
+                }
+                break;
+            }
+        }
+    }
+    return cat_true;
 }
 
 static inline const char *cat_socket_crypto_options_str(const cat_socket_crypto_options_t *options, char **options_str)
@@ -2992,6 +3024,14 @@ CAT_API const cat_sockaddr_info_t *cat_socket_getpeername_fast(cat_socket_t *soc
     return cat_socket_getname_fast(socket, cat_true);
 }
 
+#ifdef CAT_SSL
+typedef struct cat_socket_ssl_read_waiter_s {
+    cat_queue_node_t node;
+    cat_coroutine_t *coroutine;
+    const cat_socket_t *owner;
+} cat_socket_ssl_read_waiter_t;
+#endif
+
 typedef struct cat_socket_read_context_s {
     cat_bool_t once;
     char *buffer;
@@ -3000,6 +3040,10 @@ typedef struct cat_socket_read_context_s {
     cat_sockaddr_t *address;
     cat_socklen_t *address_length;
     ssize_t error;
+#ifdef CAT_SSL
+    cat_bool_t is_writer_read;
+    cat_queue_t ssl_waiters;
+#endif
 } cat_socket_read_context_t;
 
 static void cat_socket_read_alloc_callback(uv_handle_t *handle, size_t suggested_size, uv_buf_t *buf)
@@ -3138,12 +3182,14 @@ static cat_always_inline void cat_socket_clamp_address_length(cat_socklen_t *add
     }
 }
 
-static ssize_t cat_socket_internal_read_raw(
+static ssize_t cat_socket_internal_read_raw_ex(
     cat_socket_internal_t *socket_i,
     char *buffer, size_t size,
     cat_sockaddr_t *address, cat_socklen_t *address_length,
     cat_timeout_t timeout,
-    cat_bool_t once
+    cat_bool_t once,
+    size_t *commit_length,
+    cat_bool_t is_writer_read
 )
 {
     cat_bool_t is_dgram = (socket_i->type & CAT_SOCKET_TYPE_FLAG_DGRAM);
@@ -3205,11 +3251,12 @@ static ssize_t cat_socket_internal_read_raw(
                     goto _error;
                 }
                 if (once) {
-                    return error;
+                    nread = (size_t) error;
+                    goto _out;
                 }
                 nread += error;
                 if (nread == size) {
-                    return (ssize_t) nread;
+                    goto _out;
                 }
                 if (error == 0) {
                     error = CAT_ECONNRESET;
@@ -3248,6 +3295,12 @@ static ssize_t cat_socket_internal_read_raw(
             context.address_length = address_length;
         }
         context.error = CAT_ECANCELED;
+#ifdef CAT_SSL
+        context.is_writer_read = is_writer_read;
+        cat_queue_init(&context.ssl_waiters);
+#else
+        (void) is_writer_read;
+#endif
         /* wait */
         socket_i->context.io.read.data.ptr = &context;
         socket_i->context.io.read.coroutine = CAT_COROUTINE_G(current);
@@ -3273,17 +3326,41 @@ static ssize_t cat_socket_internal_read_raw(
         } else {
             uv_udp_recv_stop(&socket_i->u.udp);
         }
+        if (ret) {
+            nread = context.nread;
+        }
+        if (commit_length != NULL && nread != 0) {
+            *commit_length += nread;
+            commit_length = NULL;
+        }
+#ifdef CAT_SSL
+        {
+            cat_queue_node_t *waiter_node;
+            while ((waiter_node = cat_queue_front(&context.ssl_waiters)) != NULL) {
+                cat_socket_ssl_read_waiter_t *waiter =
+                    cat_queue_data(waiter_node, cat_socket_ssl_read_waiter_t, node);
+                cat_queue_remove(waiter_node);
+                cat_queue_init(waiter_node);
+                cat_coroutine_schedule(waiter->coroutine, SOCKET, "SSL read waiter");
+            }
+        }
+#endif
         /* handle error */
         if (unlikely(!ret)) {
             goto _wait_error;
         }
-        nread = context.nread;
         error = context.error;
         if (unlikely(error != 0)) {
             goto _error;
         }
     }
 
+#ifdef CAT_OS_UNIX_LIKE
+    _out:
+    if (commit_length != NULL && nread != 0) {
+        *commit_length += nread;
+    }
+#endif
     return (ssize_t) nread;
 
     _error:
@@ -3297,6 +3374,9 @@ static ssize_t cat_socket_internal_read_raw(
     }
     if (nread != 0) {
         /* for possible data */
+        if (commit_length != NULL) {
+            *commit_length += nread;
+        }
         return (ssize_t) nread;
     } else {
         if (is_dgram && address_length != NULL) {
@@ -3304,6 +3384,19 @@ static ssize_t cat_socket_internal_read_raw(
         }
         return -1;
     }
+}
+
+static cat_always_inline ssize_t cat_socket_internal_read_raw(
+    cat_socket_internal_t *socket_i,
+    char *buffer, size_t size,
+    cat_sockaddr_t *address, cat_socklen_t *address_length,
+    cat_timeout_t timeout,
+    cat_bool_t once
+)
+{
+    return cat_socket_internal_read_raw_ex(
+        socket_i, buffer, size, address, address_length, timeout, once, NULL, cat_false
+    );
 }
 
 static ssize_t cat_socket_internal_try_recv_raw(
@@ -3408,6 +3501,49 @@ static cat_bool_t cat_socket_internal_ssl_flush_control(
     return cat_true;
 }
 
+static cat_bool_t cat_socket_internal_wait_ssl_read(
+    const cat_socket_t *owner,
+    cat_socket_internal_t *socket_i,
+    cat_timeout_t *timeout,
+    cat_bool_t is_write
+)
+{
+    cat_socket_read_context_t *read_context =
+        (cat_socket_read_context_t *) socket_i->context.io.read.data.ptr;
+    cat_socket_ssl_read_waiter_t waiter;
+    cat_bool_t ret;
+
+    CAT_ASSERT(read_context != NULL);
+    waiter.coroutine = CAT_COROUTINE_G(current);
+    waiter.owner = owner;
+    cat_queue_push_back(&read_context->ssl_waiters, &waiter.node);
+    if (is_write) {
+        socket_i->io_flags |= CAT_SOCKET_IO_FLAG_WRITE;
+        cat_queue_push_back(&socket_i->context.io.write.coroutines, &waiter.coroutine->waiter.node);
+    }
+    CAT_TIME_WAIT_START() {
+        ret = cat_time_wait(*timeout);
+    } CAT_TIME_WAIT_END(*timeout);
+    cat_queue_remove(&waiter.node);
+    if (is_write) {
+        cat_queue_remove(&waiter.coroutine->waiter.node);
+        if (cat_queue_empty(&socket_i->context.io.write.coroutines)) {
+            socket_i->io_flags ^= CAT_SOCKET_IO_FLAG_WRITE;
+        }
+    }
+    if (unlikely(!ret)) {
+        cat_update_last_error_with_previous(is_write ? "Socket write wait failed" : "Socket read wait failed");
+        return cat_false;
+    }
+    if (unlikely((socket_i->flags & CAT_SOCKET_INTERNAL_FLAG_CLOSED) ||
+                 (owner != NULL && !cat_socket_internal_has_owner(socket_i, owner)))) {
+        cat_update_last_error(CAT_ECANCELED, is_write ? "Socket write has been canceled" : "Socket read has been canceled");
+        return cat_false;
+    }
+
+    return cat_true;
+}
+
 static ssize_t cat_socket_internal_read_decrypted(
     cat_socket_internal_t *socket_i,
     char *buffer, size_t size,
@@ -3443,6 +3579,11 @@ static ssize_t cat_socket_internal_read_decrypted(
                 cat_socket_internal_unrecoverable_io_error(socket_i);
                 goto _error;
             }
+            if (unlikely(socket_i->context.io.read.owner != NULL &&
+                         !cat_socket_internal_has_owner(socket_i, socket_i->context.io.read.owner))) {
+                cat_update_last_error(CAT_ECANCELED, "Socket read has been canceled");
+                goto _error;
+            }
         }
 
         if (out_length > 0) {
@@ -3467,10 +3608,20 @@ static ssize_t cat_socket_internal_read_decrypted(
             continue;
         }
 
+        if (socket_i->io_flags & CAT_SOCKET_IO_FLAG_READ) {
+            /* A concurrent encrypted write started a raw read while this reader
+             * flushed TLS control frames, so wait for that raw read instead of
+             * starting a second one on the same stream */
+            if (!cat_socket_internal_wait_ssl_read(socket_i->context.io.read.owner, socket_i, &timeout, cat_false)) {
+                goto _error;
+            }
+            continue;
+        }
+
         CAT_TIME_WAIT_START() {
-            n = cat_socket_internal_read_raw(
+            n = cat_socket_internal_read_raw_ex(
                 socket_i, read_buffer->value + read_buffer->length, read_buffer->size - read_buffer->length,
-                address, address_length, timeout, cat_true
+                address, address_length, timeout, cat_true, &read_buffer->length, cat_false
             );
         } CAT_TIME_WAIT_END(timeout);
 
@@ -3481,8 +3632,6 @@ static ssize_t cat_socket_internal_read_decrypted(
             }
             goto _error;
         }
-
-        read_buffer->length += n;
     }
 
     return (ssize_t) nread;
@@ -3924,22 +4073,66 @@ static cat_bool_t cat_socket_internal_write_encrypted(
 )
 {
     cat_ssl_t *ssl = socket_i->ssl; CAT_ASSERT(ssl != NULL);
+    cat_buffer_t *read_buffer = &ssl->read_buffer;
     char *encrypted_data;
     size_t encrypted_length;
     cat_bool_t ret;
 
     /* Notice: we must encrypt all buffers at once,
      * otherwise we will not be able to support queued writes */
-    ret = cat_ssl_encrypt(
-        socket_i->ssl,
-        (const cat_io_vector_t *) vector, vector_count,
-        &encrypted_data, &encrypted_length
-    );
-
-    if (unlikely(!ret)) {
-        cat_update_last_error_with_previous("Socket SSL write failed");
-        cat_socket_internal_ssl_recoverability_check(socket_i);
-        return cat_false;
+    while (1) {
+        ret = cat_ssl_encrypt(
+            ssl,
+            (const cat_io_vector_t *) vector, vector_count,
+            &encrypted_data, &encrypted_length
+        );
+        if (likely(ret)) {
+            break;
+        }
+        if (cat_get_last_error_code() != CAT_EAGAIN || (ssl->flags & CAT_SSL_FLAG_RENEGOTIATION_PAUSED)) {
+            cat_update_last_error_with_previous("Socket SSL write failed");
+            cat_socket_internal_ssl_recoverability_check(socket_i);
+            return cat_false;
+        }
+        if (BIO_ctrl_pending(ssl->nbio) != 0) {
+            CAT_TIME_WAIT_START() {
+                ret = cat_socket_internal_ssl_flush_control(socket_i, timeout, cat_true);
+            } CAT_TIME_WAIT_END(timeout);
+            if (unlikely(!ret)) {
+                cat_socket_internal_unrecoverable_io_error(socket_i);
+                cat_update_last_error_with_previous("Socket SSL write failed");
+                return cat_false;
+            }
+            continue;
+        }
+        if (socket_i->io_flags & CAT_SOCKET_IO_FLAG_READ) {
+            if (!cat_socket_internal_wait_ssl_read(NULL, socket_i, &timeout, cat_true)) {
+                cat_update_last_error_with_previous("Socket SSL write failed");
+                return cat_false;
+            }
+            continue;
+        }
+        ssize_t n;
+        CAT_TIME_WAIT_START() {
+            n = cat_socket_internal_read_raw_ex(
+                socket_i,
+                read_buffer->value + read_buffer->length,
+                read_buffer->size - read_buffer->length,
+                NULL, NULL, timeout, cat_true,
+                &read_buffer->length, cat_true
+            );
+        } CAT_TIME_WAIT_END(timeout);
+        if (unlikely(n <= 0)) {
+            if (n == 0) {
+                cat_update_last_error(CAT_ECONNRESET, "Socket SSL write failed: peer closed connection during TLS handshake");
+            } else {
+                cat_update_last_error_with_previous("Socket SSL write failed");
+            }
+            if (!(socket_i->flags & CAT_SOCKET_INTERNAL_FLAG_CLOSED)) {
+                cat_socket_internal_ssl_recoverability_check(socket_i);
+            }
+            return cat_false;
+        }
     }
 
     // Create single vector for raw write
@@ -3989,13 +4182,47 @@ static ssize_t cat_socket_internal_try_write_encrypted(
     /* Notice: we must encrypt all buffers at once,
      * otherwise we will not be able to support queued writes. */
     CAT_PROTECT_LAST_ERROR_START() {
-        encrypted = cat_ssl_encrypt(
-            socket_i->ssl,
-            (const cat_io_vector_t *) vector, vector_count,
-            &encrypted_data, &encrypted_length
-        );
-        if (unlikely(!encrypted)) {
+        while (1) {
+            encrypted = cat_ssl_encrypt(
+                ssl,
+                (const cat_io_vector_t *) vector, vector_count,
+                &encrypted_data, &encrypted_length
+            );
+            if (likely(encrypted)) {
+                break;
+            }
             error = cat_get_last_error_code();
+            if (error != CAT_EAGAIN || (ssl->flags & CAT_SSL_FLAG_RENEGOTIATION_PAUSED)) {
+                break;
+            }
+            cat_bool_t had_control_data = BIO_ctrl_pending(ssl->nbio) != 0;
+            if (!cat_socket_internal_ssl_flush_control(socket_i, 0, cat_false)) {
+                cat_socket_internal_unrecoverable_io_error(socket_i);
+                error = cat_get_last_error_code();
+                break;
+            }
+            if (had_control_data) {
+                continue;
+            }
+            if (!(socket_i->io_flags & CAT_SOCKET_IO_FLAG_READ)) {
+                cat_buffer_t *read_buffer = &ssl->read_buffer;
+                ssize_t nread = cat_socket_internal_try_recv_raw(
+                    socket_i,
+                    read_buffer->value + read_buffer->length,
+                    read_buffer->size - read_buffer->length,
+                    NULL, NULL
+                );
+                if (nread > 0) {
+                    read_buffer->length += (size_t) nread;
+                    continue;
+                }
+                if (nread == 0) {
+                    error = CAT_ECONNRESET;
+                } else if (nread != CAT_EAGAIN && nread != CAT_EMISUSE) {
+                    error = (cat_errno_t) nread;
+                }
+            }
+            break;
         }
     } CAT_PROTECT_LAST_ERROR_END();
     if (unlikely(!encrypted)) {
@@ -4107,8 +4334,27 @@ static cat_always_inline ssize_t cat_socket_internal_try_write(
     } \
 } while (0)
 
+#ifdef CAT_SSL
+#define CAT_SOCKET_SSL_IS_WRITER_READING(_socket_i) \
+    ((_socket_i)->ssl != NULL && ((_socket_i)->io_flags & CAT_SOCKET_IO_FLAG_READ) && (_socket_i)->context.io.read.owner == NULL)
+#define CAT_SOCKET_WAIT_SSL_WRITER_READ(_socket, _socket_i, _io_flag, _timeout, _failure) do { \
+    if ((_io_flag) == CAT_SOCKET_IO_FLAG_READ) { \
+        while (unlikely(CAT_SOCKET_SSL_IS_WRITER_READING(_socket_i))) { \
+            if (!cat_socket_internal_wait_ssl_read(_socket, _socket_i, &(_timeout), cat_false)) { \
+                _failure; \
+            } \
+        } \
+    } \
+} while (0)
+#else
+#define CAT_SOCKET_SSL_IS_WRITER_READING(_socket_i) cat_false
+#define CAT_SOCKET_WAIT_SSL_WRITER_READ(_socket, _socket_i, _io_flag, _timeout, _failure)
+#endif
+
 #define CAT_SOCKET_IO_CHECK_RAW(_socket, _socket_i, _io_flag, _timeout, _failure) \
-    CAT_SOCKET_INTERNAL_GETTER_WITH_IO(_socket, _socket_i, _io_flag, _failure); \
+    CAT_SOCKET_INTERNAL_GETTER(_socket, _socket_i, _failure); \
+    CAT_SOCKET_WAIT_SSL_WRITER_READ(_socket, _socket_i, _io_flag, _timeout, _failure); \
+    CAT_SOCKET_INTERNAL_CHECK_IO(_socket, _socket_i, _io_flag, _failure); \
     CAT_SOCKET_INTERNAL_IO_ESTABLISHED_CHECK_FOR_STREAM(_socket, _socket_i, _io_flag, _timeout, _failure)
 
 #define CAT_SOCKET_IO_CHECK(_socket, _socket_i, _io_flag, _timeout, _failure) \
@@ -4136,7 +4382,8 @@ static cat_always_inline ssize_t cat_socket_read_impl(cat_socket_t *socket, char
 
 static cat_always_inline ssize_t cat_socket_try_recv_impl(cat_socket_t *socket, char *buffer, size_t size, cat_sockaddr_t *address, cat_socklen_t *address_length)
 {
-    CAT_SOCKET_TRY_IO_CHECK(socket, socket_i, CAT_SOCKET_IO_FLAG_READ, return error);
+    CAT_SOCKET_TRY_IO_CHECK(socket, socket_i, CAT_SOCKET_IO_FLAG_READ,
+        return (error == CAT_ELOCKED && CAT_SOCKET_SSL_IS_WRITER_READING(socket_i)) ? CAT_EAGAIN : error);
     return cat_socket_internal_try_recv(socket_i, buffer, size, address, address_length);
 }
 
@@ -4193,7 +4440,8 @@ static ssize_t cat_socket_recv_from_impl(cat_socket_t *socket, char *buffer, siz
 
 static ssize_t cat_socket_try_recv_from_impl(cat_socket_t *socket, char *buffer, size_t size, char *name, size_t *name_length, int *port)
 {
-    CAT_SOCKET_TRY_IO_CHECK(socket, socket_i, CAT_SOCKET_IO_FLAG_READ, return error);
+    CAT_SOCKET_TRY_IO_CHECK(socket, socket_i, CAT_SOCKET_IO_FLAG_READ,
+        return (error == CAT_ELOCKED && CAT_SOCKET_SSL_IS_WRITER_READING(socket_i)) ? CAT_EAGAIN : error);
     CAT_SOCKET_READ_ADDRESS_CONTEXT(address, name, name_length, port);
     ssize_t ret;
 
@@ -5255,19 +5503,69 @@ static void cat_socket_internal_cancel_try_connect_waiters(
     }
 }
 
+#ifdef CAT_SSL
+static void cat_socket_internal_cancel_ssl_read_waiters(
+    cat_socket_internal_t *socket_i,
+    const cat_socket_t *owner
+)
+{
+    cat_socket_read_context_t *read_context;
+    cat_queue_t pending;
+    cat_queue_node_t *node;
+
+    if (socket_i->ssl == NULL || !(socket_i->io_flags & CAT_SOCKET_IO_FLAG_READ)) {
+        return;
+    }
+    read_context = (cat_socket_read_context_t *) socket_i->context.io.read.data.ptr;
+    if (read_context == NULL) {
+        return;
+    }
+
+    cat_queue_init(&pending);
+    node = cat_queue_next(&read_context->ssl_waiters);
+    while (node != &read_context->ssl_waiters) {
+        cat_queue_node_t *next = cat_queue_next(node);
+        cat_socket_ssl_read_waiter_t *waiter =
+            cat_queue_data(node, cat_socket_ssl_read_waiter_t, node);
+        if (owner == NULL || waiter->owner == owner) {
+            cat_queue_remove(node);
+            cat_queue_push_back(&pending, node);
+        }
+        node = next;
+    }
+
+    while ((node = cat_queue_front(&pending)) != NULL) {
+        cat_socket_ssl_read_waiter_t *waiter =
+            cat_queue_data(node, cat_socket_ssl_read_waiter_t, node);
+        cat_queue_remove(node);
+        cat_queue_init(node);
+        cat_socket_io_cancel(waiter->coroutine, "read");
+    }
+}
+#endif
+
 /* An internal socket may be shared by several handles, so a close cancels only
  * the waits started by its own handle. Writes reference caller buffers and the
  * transport, so they stay on the last-reference teardown path. */
 static cat_always_inline void cat_socket_internal_cancel_owned_io(cat_socket_internal_t *socket_i, const cat_socket_t *socket)
 {
     cat_socket_internal_cancel_try_connect_waiters(socket_i, socket);
+#ifdef CAT_SSL
+    cat_socket_internal_cancel_ssl_read_waiters(socket_i, socket);
+#endif
     if (socket_i->io_flags == CAT_SOCKET_IO_FLAG_BIND && socket_i->context.bind.owner == socket) {
         cat_socket_io_cancel(socket_i->context.bind.coroutine, "bind");
     } else if (socket_i->io_flags == CAT_SOCKET_IO_FLAG_ACCEPT && socket_i->context.accept.owner == socket) {
         cat_socket_io_cancel(socket_i->context.accept.coroutine, "accept");
     } else if (socket_i->io_flags == CAT_SOCKET_IO_FLAG_CONNECT && socket_i->context.connect.owner == socket) {
         cat_socket_io_cancel(socket_i->context.connect.coroutine, "connect");
-    } else if ((socket_i->io_flags & CAT_SOCKET_IO_FLAG_READ) && socket_i->context.io.read.owner == socket) {
+    } else if ((socket_i->io_flags & CAT_SOCKET_IO_FLAG_READ) &&
+               socket_i->context.io.read.owner == socket
+#ifdef CAT_SSL
+               && (socket_i->context.io.read.data.ptr == NULL ||
+                   !((cat_socket_read_context_t *) socket_i->context.io.read.data.ptr)->is_writer_read)
+#endif
+    ) {
         cat_socket_io_cancel(socket_i->context.io.read.coroutine, "read");
     }
 }
@@ -5387,6 +5685,9 @@ static void cat_socket_internal_close_impl(cat_socket_internal_t *socket_i, cat_
 #endif
         }
         if (socket_i->io_flags & CAT_SOCKET_IO_FLAG_READ) {
+#ifdef CAT_SSL
+            cat_socket_internal_cancel_ssl_read_waiters(socket_i, NULL);
+#endif
             cat_socket_io_cancel(socket_i->context.io.read.coroutine, "read");
         }
     }
@@ -5777,7 +6078,7 @@ CAT_API cat_socket_io_flags_t cat_socket_get_io_state(const cat_socket_t *socket
 {
     CAT_SOCKET_INTERNAL_GETTER(socket, socket_i, return 0);
 
-    return socket_i->io_flags;
+    return cat_socket_internal_get_io_flags(socket_i);
 }
 
 CAT_API const char *cat_socket_get_io_state_name(const cat_socket_t *socket)

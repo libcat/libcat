@@ -1051,6 +1051,16 @@ CAT_API cat_bool_t cat_ssl_set_owned_data(cat_ssl_t *ssl, void *data, cat_ssl_ow
     return cat_true;
 }
 
+static void cat_ssl_discard_encrypted_bytes(cat_ssl_t *ssl)
+{
+    char discard[1024];
+    while (BIO_ctrl_pending(ssl->nbio) != 0) {
+        if (BIO_read(ssl->nbio, discard, sizeof(discard)) <= 0) {
+            break;
+        }
+    }
+}
+
 CAT_API cat_bool_t cat_ssl_resume_renegotiation(cat_ssl_t *ssl, cat_bool_t allow)
 {
     if (!(ssl->flags & CAT_SSL_FLAG_RENEGOTIATION_PAUSED)) {
@@ -1059,6 +1069,7 @@ CAT_API cat_bool_t cat_ssl_resume_renegotiation(cat_ssl_t *ssl, cat_bool_t allow
     }
     ssl->flags &= ~CAT_SSL_FLAG_RENEGOTIATION_PAUSED;
     if (!allow) {
+        cat_ssl_discard_encrypted_bytes(ssl);
         cat_ssl_set_shutdown(ssl, CAT_SSL_SENT_SHUTDOWN | CAT_SSL_RECEIVED_SHUTDOWN);
     }
     return cat_true;
@@ -1080,6 +1091,7 @@ static cat_bool_t cat_ssl_notify_renegotiation(cat_ssl_t *ssl)
             }
             if (!ret) {
                 ssl->flags &= ~CAT_SSL_FLAG_RENEGOTIATION_PAUSED;
+                cat_ssl_discard_encrypted_bytes(ssl);
                 cat_ssl_set_shutdown(ssl, CAT_SSL_SENT_SHUTDOWN | CAT_SSL_RECEIVED_SHUTDOWN);
                 return cat_false;
             }
@@ -1120,7 +1132,7 @@ CAT_API cat_ssl_ret_t cat_ssl_handshake(cat_ssl_t *ssl)
 {
     cat_ssl_connection_t *connection = ssl->connection;
 
-    if (ssl->flags & CAT_SSL_FLAG_HANDSHAKE_OK) {
+    if ((ssl->flags & CAT_SSL_FLAG_HANDSHAKE_OK) && !SSL_in_init(connection)) {
         return CAT_SSL_RET_OK;
     }
 
@@ -1632,6 +1644,25 @@ CAT_API cat_bool_t cat_ssl_encrypt(
         size_t offset = 0;
 
         while (offset < current_vector->length) {
+            if (SSL_in_init(ssl->connection) && ssl->read_buffer.length != 0) {
+                size_t feed_offset = 0;
+                while (feed_offset < ssl->read_buffer.length) {
+                    size_t write_size = ssl->read_buffer.length - feed_offset;
+                    if (write_size > INT_MAX) {
+                        write_size = INT_MAX;
+                    }
+                    int n = cat_ssl_write_encrypted_bytes(ssl, ssl->read_buffer.value + feed_offset, write_size);
+                    if (n > 0) {
+                        feed_offset += (size_t) n;
+                    } else if (n == CAT_RET_NONE) {
+                        break;
+                    } else {
+                        cat_buffer_truncate_from(&ssl->read_buffer, feed_offset, SIZE_MAX);
+                        goto error_free;
+                    }
+                }
+                cat_buffer_truncate_from(&ssl->read_buffer, feed_offset, SIZE_MAX);
+            }
 
             cat_ssl_clear_error();
 
@@ -1671,6 +1702,11 @@ CAT_API cat_bool_t cat_ssl_encrypt(
                     // needs to get the encrypted data
                     /* fall through */
                 case SSL_ERROR_WANT_WRITE:
+                    if (error == SSL_ERROR_WANT_WRITE && SSL_in_init(ssl->connection)) {
+                        CAT_ASSERT(encrypted_total_length == 0);
+                        cat_update_last_error(CAT_EAGAIN, "SSL_write() needs to flush TLS handshake output");
+                        goto error_free;
+                    }
                     // ssl bio buffer is full, clear it
                     while (1) {
                         if (encrypted_total_length == encrypted_buffer_size) {
@@ -1726,9 +1762,12 @@ CAT_API cat_bool_t cat_ssl_encrypt(
                     }
                     break;
                 case SSL_ERROR_WANT_READ:
-                    // this may happen when re-negotiation is enabled
-                    // since we hardcoded to disable it, just error out
-                    /* fall through */
+                    CAT_ASSERT(encrypted_total_length == 0);
+                    if (ssl->read_buffer.length != 0 && BIO_ctrl_pending(ssl->nbio) == 0) {
+                        continue;
+                    }
+                    cat_update_last_error(CAT_EAGAIN, "SSL_write() needs more TLS handshake input");
+                    goto error_free;
                 default:
                     cat_ssl_update_last_error(CAT_ESSL, "SSL_write() error");
                     cat_ssl_unrecoverable_error(ssl);

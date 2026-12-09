@@ -479,6 +479,273 @@ TEST(cat_socket, renegotiation_decisions_preserve_connection_lifetime)
     }
 }
 
+TEST(cat_socket, resume_renegotiation_flushes_pending_server_hello_after_plaintext)
+{
+    const auto paths = publicCAPair->exportPEMs();
+    struct notification {
+        unsigned int calls = 0;
+        cat_bool_t paused = cat_false;
+    } state;
+
+    cat_ssl_context_t *peer_context = cat_ssl_context_create(CAT_SSL_METHOD_TLS, CAT_SSL_PROTOCOL_TLSv1_2);
+    ASSERT_NE(peer_context, nullptr);
+    DEFER(cat_ssl_context_close(peer_context));
+    cat_ssl_context_disable_verify_peer(peer_context);
+
+    cat_ssl_t peer = {};
+    ASSERT_EQ(cat_ssl_create(&peer, peer_context), &peer);
+    DEFER(cat_ssl_close(&peer));
+    cat_ssl_set_connect_state(&peer);
+    cat_ssl_configure_renegotiation(&peer, cat_true, nullptr, nullptr);
+
+    cat_socket_t server, client, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(if (cat_socket_is_available(&client)) { cat_socket_close(&client); });
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4), cat_socket_get_sock_port(&server)));
+
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); });
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    cat_socket_crypto_options_t options;
+    cat_socket_crypto_options_init(&options, cat_false);
+    options.protocols = CAT_SSL_PROTOCOL_TLSv1_2;
+    options.certificate = paths.cert;
+    options.certificate_key = paths.key;
+    options.allow_renegotiation = cat_true;
+    options.renegotiation_callback_data = &state;
+    options.renegotiation_callback = [](cat_ssl_t *ssl, void *data) -> cat_bool_t {
+        notification *info = static_cast<notification *>(data);
+        info->calls++;
+        info->paused = cat_ssl_pause_renegotiation(ssl);
+        return info->paused;
+    };
+
+    wait_group wg;
+    cat_bool_t peer_ready = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        peer_ready = drive_tls_peer_handshake(&peer, &client);
+    });
+    DEFER(
+        if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); }
+        if (cat_socket_is_available(&client)) { cat_socket_close(&client); }
+        wg(TEST_IO_TIMEOUT);
+    );
+    ASSERT_TRUE(cat_socket_enable_crypto(&connection, &options)) << cat_get_last_error_message();
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(peer_ready);
+
+    // Coalesce an application record and a TLS 1.2 renegotiation ClientHello into one write.
+    std::string coalesced;
+    {
+        char hello_plain[] = "hello";
+        cat_io_vector_t vector;
+        vector.base = hello_plain;
+        vector.length = sizeof(hello_plain) - 1;
+        char *encrypted = nullptr;
+        size_t encrypted_length = 0;
+        ASSERT_TRUE(cat_ssl_encrypt(&peer, &vector, 1, &encrypted, &encrypted_length));
+        DEFER(cat_free(encrypted));
+        coalesced.append(encrypted, encrypted_length);
+    }
+    ASSERT_EQ(SSL_renegotiate(peer.connection), 1);
+    int hs_ret = SSL_do_handshake(peer.connection);
+    ASSERT_EQ(SSL_get_error(peer.connection, hs_ret), SSL_ERROR_WANT_READ);
+    {
+        char hs_buf[CAT_SSL_BUFFER_SIZE];
+        int hs_len;
+        while ((hs_len = cat_ssl_read_encrypted_bytes(&peer, hs_buf, sizeof(hs_buf))) > 0) {
+            coalesced.append(hs_buf, static_cast<size_t>(hs_len));
+        }
+        ASSERT_EQ(hs_len, CAT_RET_NONE);
+    }
+    ASSERT_TRUE(cat_socket_send(&client, coalesced.data(), coalesced.size()));
+
+    cat_bool_t peer_completed = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        peer_completed = drive_tls_peer_handshake(&peer, &client);
+        if (peer_completed) {
+            char after_plain[] = "after";
+            cat_io_vector_t vector;
+            vector.base = after_plain;
+            vector.length = sizeof(after_plain) - 1;
+            char *encrypted = nullptr;
+            size_t encrypted_length = 0;
+            DEFER(cat_free(encrypted));
+            peer_completed = cat_ssl_encrypt(&peer, &vector, 1, &encrypted, &encrypted_length) &&
+                cat_socket_send(&client, encrypted, encrypted_length);
+        }
+    });
+
+    char buffer[16];
+    ssize_t received = cat_socket_recv(&connection, buffer, sizeof(buffer));
+    ASSERT_EQ(received, 5);
+    ASSERT_EQ(std::string(buffer, 5), "hello");
+    ASSERT_EQ(state.calls, 1U);
+    ASSERT_TRUE(state.paused);
+
+    // Resume renegotiation and wait for readability without issuing an immediate recv first.
+    ASSERT_TRUE(cat_socket_resume_renegotiation(&connection, cat_true));
+    ASSERT_EQ(cat_poll_one(cat_socket_get_fd(&connection), POLLIN, nullptr, 300), CAT_RET_OK);
+    ASSERT_EQ(cat_socket_read(&connection, buffer, 5), 5);
+    ASSERT_EQ(std::string(buffer, 5), "after");
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(peer_completed);
+}
+
+TEST(cat_socket, writes_survive_and_complete_during_tls12_renegotiation)
+{
+    const auto paths = publicCAPair->exportPEMs();
+    unsigned int reneg_calls = 0;
+
+    cat_ssl_context_t *peer_context = cat_ssl_context_create(CAT_SSL_METHOD_TLS, CAT_SSL_PROTOCOL_TLSv1_2);
+    ASSERT_NE(peer_context, nullptr);
+    DEFER(cat_ssl_context_close(peer_context));
+    cat_ssl_context_disable_verify_peer(peer_context);
+
+    cat_ssl_t peer = {};
+    ASSERT_EQ(cat_ssl_create(&peer, peer_context), &peer);
+    DEFER(cat_ssl_close(&peer));
+    cat_ssl_set_connect_state(&peer);
+    cat_ssl_configure_renegotiation(&peer, cat_true, nullptr, nullptr);
+
+    cat_socket_t server, client, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(if (cat_socket_is_available(&client)) { cat_socket_close(&client); });
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4), cat_socket_get_sock_port(&server)));
+
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); });
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    cat_socket_crypto_options_t options;
+    cat_socket_crypto_options_init(&options, cat_false);
+    options.protocols = CAT_SSL_PROTOCOL_TLSv1_2;
+    options.certificate = paths.cert;
+    options.certificate_key = paths.key;
+    options.allow_renegotiation = cat_true;
+    options.renegotiation_callback_data = &reneg_calls;
+    options.renegotiation_callback = [](cat_ssl_t *ssl, void *data) -> cat_bool_t {
+        (void) ssl;
+        (*static_cast<unsigned int *>(data))++;
+        return cat_true;
+    };
+
+    wait_group wg;
+    cat_bool_t peer_ready = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        peer_ready = drive_tls_peer_handshake(&peer, &client);
+    });
+    DEFER(
+        if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); }
+        if (cat_socket_is_available(&client)) { cat_socket_close(&client); }
+        wg(TEST_IO_TIMEOUT);
+    );
+    ASSERT_TRUE(cat_socket_enable_crypto(&connection, &options)) << cat_get_last_error_message();
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(peer_ready);
+
+    // Send only ClientHello so the server enters TLS 1.2 renegotiation and waits for ClientKeyExchange.
+    ASSERT_EQ(SSL_renegotiate(peer.connection), 1);
+    int hs_ret = SSL_do_handshake(peer.connection);
+    ASSERT_EQ(SSL_get_error(peer.connection, hs_ret), SSL_ERROR_WANT_READ);
+    {
+        char hs_buf[CAT_SSL_BUFFER_SIZE];
+        int hs_len;
+        while ((hs_len = cat_ssl_read_encrypted_bytes(&peer, hs_buf, sizeof(hs_buf))) > 0) {
+            ASSERT_TRUE(cat_socket_send(&client, hs_buf, static_cast<size_t>(hs_len)));
+        }
+        ASSERT_EQ(hs_len, CAT_RET_NONE);
+    }
+
+    ASSERT_EQ(cat_poll_one(cat_socket_get_fd(&connection), POLLIN, nullptr, TEST_IO_TIMEOUT), CAT_RET_OK);
+    char buffer[16];
+    ASSERT_EQ(cat_socket_try_recv(&connection, buffer, sizeof(buffer)), CAT_EAGAIN);
+    ASSERT_EQ(reneg_calls, 1U);
+
+    // Non-blocking write during in-flight renegotiation must report EAGAIN without breaking the socket.
+    ASSERT_EQ(cat_socket_try_send(&connection, CAT_STRL("nb")), CAT_EAGAIN);
+    ASSERT_TRUE(cat_socket_is_available(&connection));
+
+    // Blocking write and concurrent blocking read must both complete once the peer finishes renegotiating.
+    cat_bool_t peer_completed = cat_false;
+    std::string peer_received;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_time_msleep(20);
+        if (!drive_tls_peer_handshake(&peer, &client)) {
+            return;
+        }
+        char ping_plain[] = "ping";
+        cat_io_vector_t vector;
+        vector.base = ping_plain;
+        vector.length = sizeof(ping_plain) - 1;
+        char *encrypted = nullptr;
+        size_t encrypted_length = 0;
+        DEFER(cat_free(encrypted));
+        if (!cat_ssl_encrypt(&peer, &vector, 1, &encrypted, &encrypted_length) ||
+            !cat_socket_send(&client, encrypted, encrypted_length)) {
+            return;
+        }
+        char raw_buf[CAT_SSL_BUFFER_SIZE];
+        char plain_buf[16];
+        while (peer_received.size() < 4) {
+            size_t out_len = sizeof(plain_buf);
+            cat_bool_t eof = cat_false;
+            if (!cat_ssl_decrypt(&peer, plain_buf, &out_len, &eof) || eof) {
+                return;
+            }
+            if (out_len > 0) {
+                peer_received.append(plain_buf, out_len);
+                continue;
+            }
+            ssize_t n = cat_socket_recv_ex(&client, raw_buf, sizeof(raw_buf), 1000);
+            if (n <= 0) {
+                return;
+            }
+            ASSERT_TRUE(cat_buffer_append(&peer.read_buffer, raw_buf, static_cast<size_t>(n)));
+        }
+        peer_completed = cat_true;
+    });
+
+    ssize_t server_read_ret = -1;
+    std::string server_received;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_time_msleep(5);
+        char read_buf[16];
+        server_read_ret = cat_socket_read_ex(&connection, read_buf, 4, 1000);
+        if (server_read_ret > 0) {
+            server_received.assign(read_buf, static_cast<size_t>(server_read_ret));
+        }
+    });
+
+    ASSERT_TRUE(cat_socket_send_ex(&connection, CAT_STRL("pong"), 1000)) << cat_get_last_error_message();
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(peer_completed);
+    ASSERT_EQ(peer_received, "pong");
+    ASSERT_EQ(server_read_ret, 4);
+    ASSERT_EQ(server_received, "ping");
+}
+
 TEST(cat_ssl, peer_certificate_identity_rules)
 {
     const struct {
@@ -691,5 +958,159 @@ TEST(cat_socket, crypto_peer_name_check_flags_reach_the_handshake)
 
         }
     }
+}
+
+TEST(cat_socket_crypto_config, reader_and_writer_both_read_during_renegotiation)
+{
+    const auto paths = publicCAPair->exportPEMs();
+    unsigned int reneg_calls = 0;
+
+    cat_ssl_context_t *peer_context = cat_ssl_context_create(CAT_SSL_METHOD_TLS, CAT_SSL_PROTOCOL_TLSv1_2);
+    ASSERT_NE(peer_context, nullptr);
+    DEFER(cat_ssl_context_close(peer_context));
+    cat_ssl_context_disable_verify_peer(peer_context);
+
+    cat_ssl_t peer = {};
+    ASSERT_EQ(cat_ssl_create(&peer, peer_context), &peer);
+    DEFER(cat_ssl_close(&peer));
+    cat_ssl_set_connect_state(&peer);
+    cat_ssl_configure_renegotiation(&peer, cat_true, nullptr, nullptr);
+
+    cat_socket_t server, client, connection, side_client, side_connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+    DEFER(if (cat_socket_is_available(&client)) { cat_socket_close(&client); });
+    ASSERT_TRUE(cat_socket_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4), cat_socket_get_sock_port(&server)));
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); });
+    ASSERT_TRUE(cat_socket_accept(&server, &connection));
+
+    /* A second plain connection whose readiness wakes the writer in the same poll batch */
+    ASSERT_EQ(cat_socket_create(&side_client, CAT_SOCKET_TYPE_TCP4), &side_client);
+    DEFER(if (cat_socket_is_available(&side_client)) { cat_socket_close(&side_client); });
+    ASSERT_TRUE(cat_socket_connect_to(&side_client, CAT_STRL(TEST_LISTEN_IPV4), cat_socket_get_sock_port(&server)));
+    ASSERT_EQ(cat_socket_create(&side_connection, CAT_SOCKET_TYPE_TCP), &side_connection);
+    DEFER(if (cat_socket_is_available(&side_connection)) { cat_socket_close(&side_connection); });
+    ASSERT_TRUE(cat_socket_accept(&server, &side_connection));
+
+    cat_socket_crypto_options_t options;
+    cat_socket_crypto_options_init(&options, cat_false);
+    options.protocols = CAT_SSL_PROTOCOL_TLSv1_2;
+    options.certificate = paths.cert;
+    options.certificate_key = paths.key;
+    options.allow_renegotiation = cat_true;
+    options.renegotiation_callback_data = &reneg_calls;
+    options.renegotiation_callback = [](cat_ssl_t *ssl, void *data) -> cat_bool_t {
+        (void) ssl;
+        (*static_cast<unsigned int *>(data))++;
+        return cat_true;
+    };
+
+    wait_group wg;
+    cat_bool_t peer_ready = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        peer_ready = drive_tls_peer_handshake(&peer, &client);
+    });
+    DEFER(
+        if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); }
+        if (cat_socket_is_available(&client)) { cat_socket_close(&client); }
+        if (cat_socket_is_available(&side_connection)) { cat_socket_close(&side_connection); }
+        if (cat_socket_is_available(&side_client)) { cat_socket_close(&side_client); }
+        wg(TEST_IO_TIMEOUT);
+    );
+    ASSERT_TRUE(cat_socket_enable_crypto(&connection, &options)) << cat_get_last_error_message();
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(peer_ready);
+
+    ssize_t server_read_ret = -1;
+    std::string server_received;
+    cat_bool_t write_ok = cat_false;
+
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        char read_buf[16];
+        server_read_ret = cat_socket_read_ex(&connection, read_buf, 4, 3000);
+        if (server_read_ret > 0) {
+            server_received.assign(read_buf, static_cast<size_t>(server_read_ret));
+        }
+    });
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        char side[1];
+        if (cat_socket_recv_ex(&side_connection, side, sizeof(side), 3000) <= 0) {
+            return;
+        }
+        write_ok = cat_socket_send_ex(&connection, CAT_STRL("pong"), 3000);
+    });
+    cat_bool_t peer_completed = cat_false;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_time_msleep(50);
+        if (!drive_tls_peer_handshake(&peer, &client)) {
+            return;
+        }
+        char ping_plain[] = "ping";
+        cat_io_vector_t vector;
+        vector.base = ping_plain;
+        vector.length = sizeof(ping_plain) - 1;
+        char *encrypted = nullptr;
+        size_t encrypted_length = 0;
+        DEFER(cat_free(encrypted));
+        if (!cat_ssl_encrypt(&peer, &vector, 1, &encrypted, &encrypted_length) ||
+            !cat_socket_send(&client, encrypted, encrypted_length)) {
+            return;
+        }
+        char raw_buf[CAT_SSL_BUFFER_SIZE];
+        char plain_buf[16];
+        std::string received;
+        while (received.size() < 4) {
+            size_t out_len = sizeof(plain_buf);
+            cat_bool_t eof = cat_false;
+            if (!cat_ssl_decrypt(&peer, plain_buf, &out_len, &eof) || eof) {
+                return;
+            }
+            if (out_len > 0) {
+                received.append(plain_buf, out_len);
+                continue;
+            }
+            ssize_t n = cat_socket_recv_ex(&client, raw_buf, sizeof(raw_buf), 2000);
+            if (n <= 0) {
+                return;
+            }
+            if (!cat_buffer_append(&peer.read_buffer, raw_buf, static_cast<size_t>(n))) {
+                return;
+            }
+        }
+        peer_completed = (received == "pong");
+    });
+
+    ASSERT_GE(cat_time_msleep(10), 0);
+    ASSERT_EQ(SSL_renegotiate(peer.connection), 1);
+    int hs_ret = SSL_do_handshake(peer.connection);
+    ASSERT_EQ(SSL_get_error(peer.connection, hs_ret), SSL_ERROR_WANT_READ);
+    {
+        char hs_buf[CAT_SSL_BUFFER_SIZE];
+        int hs_len;
+        while ((hs_len = cat_ssl_read_encrypted_bytes(&peer, hs_buf, sizeof(hs_buf))) > 0) {
+            ASSERT_EQ(cat_socket_try_send(&client, hs_buf, static_cast<size_t>(hs_len)), hs_len);
+        }
+    }
+    ASSERT_EQ(cat_socket_try_send(&side_client, CAT_STRL("x")), 1);
+
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    EXPECT_TRUE(write_ok) << cat_get_last_error_message();
+    EXPECT_EQ(server_read_ret, 4);
+    EXPECT_EQ(server_received, "ping");
+    EXPECT_TRUE(peer_completed);
+    EXPECT_EQ(reneg_calls, 1U);
 }
 #endif
