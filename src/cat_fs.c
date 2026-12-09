@@ -252,6 +252,11 @@ static LPCWSTR cat_fs_mbs2wcs(const char *mbs)
         NULL, // dest: no output
         0 // destlen: nope
     );
+    /* an invalid code sequence converts nothing, and a zero size can not hold
+     * the terminator below */
+    if (bufsiz == 0) {
+        return NULL;
+    }
     LPWSTR wcs = HeapAlloc(GetProcessHeap(), 0, bufsiz * sizeof(WCHAR));
     if (NULL == wcs) {
         return wcs;
@@ -281,6 +286,11 @@ static const char *cat_fs_wcs2mbs(LPCWSTR wcs)
         NULL, // default char
         FALSE // use default char
     );
+    /* an invalid code sequence converts nothing, and a zero size can not hold
+     * the terminator below */
+    if (bufsiz == 0) {
+        return NULL;
+    }
     char *mbs = HeapAlloc(GetProcessHeap(), 0, bufsiz * sizeof(char));
     if (NULL == mbs) {
         return mbs;
