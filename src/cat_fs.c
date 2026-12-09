@@ -57,8 +57,7 @@ typedef enum cat_fs_error_type_e {
 
 typedef enum cat_fs_freer_type_e {
     CAT_FS_FREER_NONE = 0, // do not free
-    CAT_FS_FREER_FREE, // free(x)
-    CAT_FS_FREER_CAT_FREE, // cat_free(x)
+    CAT_FS_FREER_FREE, // cat_sys_free(x)
 #ifdef CAT_OS_WIN
     CAT_FS_FREER_LOCAL_FREE, // LocalFree(x)
     CAT_FS_FREER_HEAP_FREE, // HeapFree(GetProcessHeap(), 0, x)
@@ -375,11 +374,8 @@ static inline void cat_fs_error_msg_free(cat_fs_error_t *e)
             HeapFree(GetProcessHeap(), 0, (LPVOID) e->msg);
             return;
 #endif // CAT_OS_WIN
-        case CAT_FS_FREER_CAT_FREE:
-            cat_free((void*) e->msg);
-            return;
         case CAT_FS_FREER_FREE:
-            free((void*) e->msg);
+            cat_sys_free((void *) e->msg);
             return;
 #ifdef CAT_OS_WIN
         case CAT_FS_FREER_LOCAL_FREE:
@@ -2387,8 +2383,17 @@ static void cat_fs_readdir_cb(cat_data_t *ptr)
     if (!NT_SUCCESS(status)) {
         const char *_msg;
         if (NULL != (_msg = cat_fs_proveRtlNtStatusToDosError())) {
-            data->ret.error.msg_free = CAT_FS_FREER_CAT_FREE;
-            data->ret.error.msg = cat_sprintf("%s on processing NTSTATUS %08x", _msg, status);
+            char msg_buf[128];
+            char *msg;
+            snprintf(msg_buf, sizeof(msg_buf), "%s on processing NTSTATUS %08x", _msg, (unsigned int) status);
+            msg = cat_sys_strdup(msg_buf);
+            if (msg != NULL) {
+                data->ret.error.msg_free = CAT_FS_FREER_FREE;
+                data->ret.error.msg = msg;
+            } else {
+                data->ret.error.msg_free = CAT_FS_FREER_NONE;
+                data->ret.error.msg = _msg;
+            }
             data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
             data->ret.error.val.cat_errno = CAT_UNCODED;
             return;
