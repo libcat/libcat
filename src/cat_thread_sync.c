@@ -542,14 +542,16 @@ CAT_API cat_bool_t cat_cond_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_timeo
      * mutex, so no signal can arrive between them and get lost. */
     uv_mutex_lock(&cond->wait.lock);
     cat_thread_wait_enqueue(&park, current);
-    cat_atomic_bool_store(&mutex->held, cat_false);
-    cat_atomic_uint64_store(&mutex->owner_thread, 0);
-    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
 
     /* The release has to wake a coroutine that waits for the mutex, the same way
-     * an unlock does. */
+     * an unlock does. Release the system lock before clearing held so a
+     * concurrent try_take cannot claim held while the system lock is still
+     * held and drop a wakeup when it rolls held back. */
     uv_mutex_lock(&mutex->wait.lock);
+    cat_atomic_uint64_store(&mutex->owner_thread, 0);
+    cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
     uv_mutex_unlock(&mutex->lock);
+    cat_atomic_bool_store(&mutex->held, cat_false);
     waiting = cat_thread_wait_publish(&mutex->wait);
     uv_mutex_unlock(&mutex->wait.lock);
     uv_mutex_unlock(&cond->wait.lock);
@@ -708,7 +710,6 @@ CAT_API cat_bool_t cat_mutex_lock(cat_mutex_t *mutex, cat_timeout_t timeout)
 
 CAT_API cat_bool_t cat_mutex_unlock(cat_mutex_t *mutex)
 {
-    cat_bool_t held = cat_true;
     cat_coroutine_t *coroutine;
 
     /* Release the lock and wake a waiter while the queue lock is held. A waiter
@@ -735,18 +736,21 @@ CAT_API cat_bool_t cat_mutex_unlock(cat_mutex_t *mutex)
 
     /* A release with no holder is a mistake. Report it here, because the pthread
      * release accepts it and fails later at destroy. */
-    if (unlikely(!cat_atomic_bool_compare_exchange_strong(&mutex->held, &held, cat_false))) {
+    if (unlikely(!cat_atomic_bool_load(&mutex->held))) {
         uv_mutex_unlock(&mutex->wait.lock);
         cat_update_last_error(CAT_EMISUSE, "The caller does not hold the mutex");
         return cat_false;
     }
 
     /* the holder is released with the lock, so a later condition wait can not
-     * take this caller for the holder */
+     * take this caller for the holder. Unlock the system lock before clearing
+     * held so a concurrent try_take cannot claim held while the system lock is
+     * still held and drop a wakeup when it rolls held back. */
     cat_atomic_uint64_store(&mutex->owner_thread, 0);
     cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
 
     uv_mutex_unlock(&mutex->lock);
+    cat_atomic_bool_store(&mutex->held, cat_false);
 
     if (mutex->wait_mode == CAT_SYNC_WAIT_BLOCK) {
         uv_cond_signal(&mutex->wakeup);
@@ -779,12 +783,14 @@ static cat_bool_t cat_cond_block_wait(cat_cond_t *cond, cat_mutex_t *mutex, cat_
     uv_mutex_lock(&cond->wait.lock);
 
     /* Release the mutex and wake a thread that waits for it as one step, so a
-     * release is not lost between the two. */
+     * release is not lost between the two. Release the system lock before
+     * clearing held so a concurrent try_take cannot roll held back after the
+     * signal. */
     uv_mutex_lock(&mutex->wait.lock);
-    cat_atomic_bool_store(&mutex->held, cat_false);
     cat_atomic_uint64_store(&mutex->owner_thread, 0);
     cat_atomic_uint64_store(&mutex->owner_coroutine, 0);
     uv_mutex_unlock(&mutex->lock);
+    cat_atomic_bool_store(&mutex->held, cat_false);
     uv_cond_signal(&mutex->wakeup);
     uv_mutex_unlock(&mutex->wait.lock);
 

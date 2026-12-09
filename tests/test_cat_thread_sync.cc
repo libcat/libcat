@@ -154,6 +154,49 @@ TEST(cat_thread_sync, a_waiter_takes_the_mutex_after_the_release)
     mutex_case_close(&m);
 }
 
+/* A release clears the flag before it unlocks the system lock, so a trylock can
+ * take the flag and fail the system trylock in between. The next waiter must
+ * still be woken, or it waits until the following release */
+TEST(cat_thread_sync, a_release_and_a_trylock_keep_the_wakeups)
+{
+    cat_mutex_t m;
+    std::atomic<int> acquired{0};
+    wait_group wg;
+
+    mutex_case_init(&m);
+    DEFER(mutex_case_close(&m));
+
+    for (int i = 0; i < 4; i++) {
+        co([&] {
+            wg++;
+            DEFER(wg--);
+            for (int round = 0; round < 100; round++) {
+                ASSERT_TRUE(cat_mutex_lock(&m, TEST_IO_TIMEOUT));
+                acquired++;
+                ASSERT_TRUE(cat_mutex_unlock(&m));
+                ASSERT_TRUE(cat_time_delay(1));
+            }
+        });
+    }
+
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        for (int round = 0; round < 500; round++) {
+            if (cat_mutex_lock(&m, 0)) {
+                acquired++;
+                ASSERT_TRUE(cat_mutex_unlock(&m));
+            } else {
+                ASSERT_EQ(cat_get_last_error_code(), CAT_EBUSY);
+            }
+            ASSERT_TRUE(cat_time_delay(1));
+        }
+    });
+
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_GT(acquired.load(), 0);
+}
+
 /* Every coroutine that waits for the lock gets it in turn. */
 TEST(cat_thread_sync, several_waiters_take_the_mutex_one_after_another)
 {
@@ -2143,6 +2186,75 @@ TEST(cat_thread_sync, a_release_by_another_coroutine_is_refused)
     /* the holder still owns it */
     ASSERT_TRUE(cat_mutex_unlock(&m));
     ASSERT_TRUE(cat_mutex_destroy(&m));
+}
+
+/* A cross-thread zero-timeout trylock racing with an unlock must never cause a
+ * parked or blocked waiter to lose its wakeup and time out. */
+TEST(cat_thread_sync, cross_thread_unlock_and_trylock_keep_the_wakeups)
+{
+    for (cat_sync_wait_t mode : {CAT_SYNC_WAIT_PARK, CAT_SYNC_WAIT_BLOCK}) {
+        cat_mutex_t m = {};
+        ASSERT_TRUE(cat_mutex_init_ex(&m, mode));
+        DEFER(cat_mutex_destroy(&m));
+
+        std::atomic<bool> stop{false};
+        std::atomic<int> failures{0};
+
+        std::thread trylocker([&] {
+            while (!stop.load(std::memory_order_relaxed)) {
+                if (cat_mutex_lock(&m, 0)) {
+                    cat_mutex_unlock(&m);
+                }
+            }
+        });
+
+        struct waiter_ctx_s {
+            cat_mutex_t *mutex;
+            std::atomic<bool> *stop;
+            std::atomic<int> *failures;
+            int rounds;
+        } ctx = {&m, &stop, &failures, 200};
+
+        if (mode == CAT_SYNC_WAIT_PARK) {
+            struct plain_thread_s worker = {};
+            ASSERT_TRUE(plain_thread_start(&worker, [](void *data) {
+                auto *c = static_cast<waiter_ctx_s *>(data);
+                for (int i = 0; i < c->rounds; i++) {
+                    if (!cat_mutex_lock(c->mutex, 1000)) {
+                        c->failures->fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    cat_mutex_unlock(c->mutex);
+                }
+            }, &ctx));
+
+            for (int i = 0; i < ctx.rounds; i++) {
+                ASSERT_TRUE(cat_mutex_lock(&m, 1000));
+                ASSERT_TRUE(cat_mutex_unlock(&m));
+            }
+            uv_thread_join(&worker.id);
+        } else {
+            std::thread waiter([&] {
+                for (int i = 0; i < ctx.rounds; i++) {
+                    if (!cat_mutex_lock(&m, 1000)) {
+                        failures.fetch_add(1, std::memory_order_relaxed);
+                        break;
+                    }
+                    cat_mutex_unlock(&m);
+                }
+            });
+
+            for (int i = 0; i < ctx.rounds; i++) {
+                ASSERT_TRUE(cat_mutex_lock(&m, 1000));
+                ASSERT_TRUE(cat_mutex_unlock(&m));
+            }
+            waiter.join();
+        }
+
+        stop.store(true, std::memory_order_relaxed);
+        trylocker.join();
+        ASSERT_EQ(failures.load(), 0);
+    }
 }
 
 #endif /* CAT_THREAD_SAFE */
