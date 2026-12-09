@@ -18,6 +18,8 @@
 
 #include "test.h"
 
+#include <limits>
+
 TEST(cat_sync_wait_group, base)
 {
     cat_sync_wait_group_t *wg, _wg;
@@ -95,4 +97,31 @@ TEST(cat_sync_wait_group, error)
     ASSERT_TRUE(cat_sync_wait_group_add(wg, 1));
     ASSERT_FALSE(cat_sync_wait_group_wait(wg, TEST_IO_TIMEOUT));
     ASSERT_EQ(cat_get_last_error_code(), CAT_ECANCELED);
+}
+
+TEST(cat_sync_wait_group, add_rejects_overflow_and_underflow_bounds)
+{
+    cat_sync_wait_group_t wg;
+    ASSERT_EQ(cat_sync_wait_group_create(&wg), &wg);
+
+    const ssize_t max_delta = (std::numeric_limits<ssize_t>::max)();
+    const ssize_t min_delta = (std::numeric_limits<ssize_t>::min)();
+
+    ASSERT_TRUE(cat_sync_wait_group_add(&wg, max_delta));
+    ASSERT_EQ(wg.count, (size_t) max_delta);
+
+    ASSERT_FALSE(cat_sync_wait_group_add(&wg, 1));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+    ASSERT_STREQ(cat_get_last_error_message(), "WaitGroup counter overflow");
+    ASSERT_EQ(wg.count, (size_t) max_delta);
+
+    ASSERT_FALSE(cat_sync_wait_group_add(&wg, min_delta));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+    ASSERT_EQ(wg.count, (size_t) max_delta);
+
+    ASSERT_TRUE(cat_sync_wait_group_add(&wg, -max_delta));
+    ASSERT_EQ(wg.count, 0);
+    ASSERT_FALSE(cat_sync_wait_group_add(&wg, min_delta));
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
+    ASSERT_EQ(wg.count, 0);
 }
