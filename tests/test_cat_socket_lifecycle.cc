@@ -425,6 +425,64 @@ TEST(cat_socket, try_connect_localhost)
     }
 }
 
+TEST(cat_socket, try_connect_immediate_io)
+{
+    cat_socket_t server;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+    int port = cat_socket_get_sock_port(&server);
+
+    {
+        cat_socket_t client, connection;
+        ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+        DEFER(cat_socket_close(&client));
+        ASSERT_TRUE(cat_socket_try_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4), port));
+        EXPECT_FALSE(cat_socket_is_established(&client));
+
+        char probe = 0;
+        EXPECT_EQ(cat_socket_try_send(&client, CAT_STRL("hi")), CAT_EAGAIN);
+        EXPECT_EQ(cat_socket_try_recv(&client, &probe, 1), CAT_EAGAIN);
+        EXPECT_FALSE(cat_socket_try_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4), port));
+        EXPECT_EQ(cat_get_last_error_code(), CAT_EALREADY);
+
+        ASSERT_TRUE(cat_socket_send(&client, CAT_STRL("hello")));
+        EXPECT_TRUE(cat_socket_is_established(&client));
+
+        ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+        DEFER(cat_socket_close(&connection));
+        ASSERT_TRUE(cat_socket_accept(&server, &connection));
+        char buffer[CAT_STRLEN("hello")];
+        ASSERT_EQ(cat_socket_read(&connection, buffer, sizeof(buffer)), (ssize_t) sizeof(buffer));
+        ASSERT_EQ(std::string(buffer, sizeof(buffer)), "hello");
+    }
+
+    {
+        wait_group acceptor_wg;
+        co([&] {
+            acceptor_wg++;
+            DEFER(acceptor_wg--);
+            cat_socket_t connection;
+            ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+            DEFER(cat_socket_close(&connection));
+            ASSERT_TRUE(cat_socket_accept_ex(&server, &connection, TEST_IO_TIMEOUT));
+            ASSERT_TRUE(cat_socket_send(&connection, CAT_STRL("world")));
+        });
+
+        cat_socket_t client;
+        ASSERT_EQ(cat_socket_create(&client, CAT_SOCKET_TYPE_TCP4), &client);
+        DEFER(cat_socket_close(&client));
+        ASSERT_TRUE(cat_socket_try_connect_to(&client, CAT_STRL(TEST_LISTEN_IPV4), port));
+
+        char buffer[CAT_STRLEN("world")];
+        ASSERT_EQ(cat_socket_read_ex(&client, buffer, sizeof(buffer), TEST_IO_TIMEOUT),
+            (ssize_t) sizeof(buffer));
+        ASSERT_EQ(std::string(buffer, sizeof(buffer)), "world");
+        ASSERT_TRUE(acceptor_wg(TEST_IO_TIMEOUT));
+    }
+}
+
 TEST(cat_socket, closed_socket_io_and_options)
 {
     cat_socket_t socket;
