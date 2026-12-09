@@ -2420,10 +2420,16 @@ static void cat_fs_readdir_cb(cat_data_t *ptr)
         pfdi->FileName, // src
         pfdi->FileNameLength / sizeof(WCHAR), // srclen
         fn_buf, // dest
-        4096, // destlen
+        (int) (sizeof(fn_buf) - 1), // destlen: keep room for the terminator
         NULL, // default char
         FALSE // use default char
     );
+    if (r == 0) {
+        free(pdirent);
+        data->ret.error.type = CAT_FS_ERROR_WIN32;
+        data->ret.error.val.le = GetLastError();
+        return;
+    }
     fn_buf[r] = 0;
     pdirent->name = cat_sys_strdup(fn_buf);
 
