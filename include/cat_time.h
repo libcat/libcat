@@ -85,15 +85,17 @@ CAT_API cat_bool_t cat_time_wait(cat_timeout_t timeout);
 CAT_API cat_bool_t cat_time_wait_ex(cat_timeout_t timeout, cat_time_flags_t flags);
 
 #define CAT_TIME_WAIT_START() do { \
-    cat_msec_t __time_cached = cat_time_msec_cached(); \
+    cat_msec_t __time_start = cat_time_msec(); \
 
 #define CAT_TIME_WAIT_END(timeout) \
-    if (timeout == CAT_TIMEOUT_FOREVER) { \
+    if ((timeout) < 0) { \
         break; \
     } \
-    timeout -= (cat_time_msec_cached() - __time_cached); \
-    if (unlikely(timeout < 0)) { \
-        timeout = 0; \
+    cat_msec_t __time_elapsed = cat_time_msec() - __time_start; \
+    if (unlikely(__time_elapsed >= (cat_msec_t) (timeout))) { \
+        (timeout) = 0; \
+    } else { \
+        (timeout) -= (cat_timeout_t) __time_elapsed; \
     } \
 } while (0)
 

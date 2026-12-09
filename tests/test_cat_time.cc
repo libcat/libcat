@@ -614,3 +614,16 @@ TEST(cat_time, a_timeout_can_be_closed_twice)
     /* let the close callback run so the timer is released */
     ASSERT_EQ(cat_time_msleep(1), 0);
 }
+
+TEST(cat_time, wait_start_does_not_deduct_prior_cpu_work)
+{
+    ASSERT_EQ(cat_time_delay(1), CAT_RET_OK);
+    cat_sys_usleep(80 * 1000);
+
+    cat_timeout_t timeout = 50;
+    CAT_TIME_WAIT_START() {
+        ASSERT_EQ(cat_time_delay(5), CAT_RET_OK);
+    } CAT_TIME_WAIT_END(timeout);
+
+    ASSERT_GT(timeout, 10);
+}
