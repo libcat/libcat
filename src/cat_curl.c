@@ -507,23 +507,25 @@ static CURLMcode cat_curl_multi_wait_impl(
     *numfds = 0;
 
     // kickstart wait
-    context->timedout = cat_false;
-    mcode = cat_curl_multi_socket_action(
-        multi, CURL_SOCKET_TIMEOUT, 0, running_handles
-    );
-    if (unlikely(mcode != CURLM_OK || *running_handles == 0)) {
-        // failed or this multi handle is already done
-        goto end;
-    }
+    do {
+        context->timedout = cat_false;
+        mcode = cat_curl_multi_socket_action(
+            multi, CURL_SOCKET_TIMEOUT, 0, running_handles
+        );
+        if (unlikely(mcode != CURLM_OK || *running_handles == 0)) {
+            // failed or this multi handle is already done
+            goto end;
+        }
 
-    if (context->waiter != NULL) {
-        // since 7.59.0
+        if (context->waiter != NULL) {
+            // since 7.59.0
 #ifdef CURLM_RECURSIVE_API_CALL
-        return CURLM_RECURSIVE_API_CALL;
+            return CURLM_RECURSIVE_API_CALL;
 #else
-        return CURLM_INTERNAL_ERROR;
+            return CURLM_INTERNAL_ERROR;
 #endif
-    }
+        }
+    } while (context->timedout);
 
     // process remaining curl events
     mcode = cat_curl_multi_process_ready_sockets(context, numfds, running_handles);

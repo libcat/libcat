@@ -974,4 +974,133 @@ TEST(cat_curl, multi_cleanup_twice_reports_a_missing_context)
     ASSERT_EQ(cat_get_last_error_code(), CAT_EMISUSE);
 }
 
+TEST(cat_curl, timeout_fires_during_yielding_callback_before_wait)
+{
+    cat_socket_t server;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    wait_group wg;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_socket_t conn;
+        ASSERT_EQ(cat_socket_create(&conn, CAT_SOCKET_TYPE_TCP), &conn);
+        DEFER(if (cat_socket_is_available(&conn)) { cat_socket_close(&conn); });
+        if (!cat_socket_accept_ex(&server, &conn, TEST_IO_TIMEOUT)) {
+            return;
+        }
+        std::string request;
+        char buffer[1024];
+        while (request.find("\r\n\r\n") == std::string::npos) {
+            ssize_t n = cat_socket_recv_ex(&conn, buffer, sizeof(buffer), TEST_IO_TIMEOUT);
+            if (n <= 0) {
+                return;
+            }
+            request.append(buffer, static_cast<size_t>(n));
+        }
+        (void) cat_socket_send(&conn, CAT_STRL(
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Length: 2\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "OK"
+        ));
+    });
+
+    std::string url = std::string("http://") + TEST_LISTEN_IPV4 + ":" +
+        std::to_string(cat_socket_get_sock_port(&server)) + "/";
+
+    CURLM *multi = cat_curl_multi_init();
+    ASSERT_NE(multi, nullptr);
+    DEFER(cat_curl_multi_cleanup(multi));
+
+    bool yielded = false;
+    cat_buffer_t response;
+    ASSERT_TRUE(cat_buffer_create(&response, 0));
+    DEFER(cat_buffer_close(&response));
+
+    CURL *ch = curl_easy_init();
+    ASSERT_NE(ch, nullptr);
+    DEFER(curl_easy_cleanup(ch));
+    ASSERT_EQ(curl_easy_setopt(ch, CURLOPT_URL, url.c_str()), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(ch, CURLOPT_PROXY, ""), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(ch, CURLOPT_TIMEOUT_MS, TEST_IO_TIMEOUT), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(ch, CURLOPT_WRITEFUNCTION, cat_test_curl_write_function), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(ch, CURLOPT_WRITEDATA, &response), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(ch, CURLOPT_OPENSOCKETDATA, &yielded), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(ch, CURLOPT_OPENSOCKETFUNCTION,
+        +[](void *clientp, curlsocktype purpose, struct curl_sockaddr *address) -> curl_socket_t {
+            (void) purpose;
+            bool *did_yield = static_cast<bool *>(clientp);
+            if (!*did_yield) {
+                *did_yield = true;
+                // Let the multi timer fire while context->waiter is still NULL.
+                cat_time_msleep(20);
+            }
+            return socket(address->family, address->socktype, address->protocol);
+        }), CURLE_OK);
+    ASSERT_EQ(curl_multi_add_handle(multi, ch), CURLM_OK);
+    DEFER(curl_multi_remove_handle(multi, ch));
+
+    int numfds = -1;
+    ASSERT_EQ(cat_curl_multi_wait(multi, nullptr, 0, TEST_IO_TIMEOUT, &numfds), CURLM_OK);
+    ASSERT_TRUE(yielded);
+    ASSERT_GT(numfds, 0);
+
+    int running = 1;
+    while (running > 0) {
+        ASSERT_EQ(cat_curl_multi_wait(multi, nullptr, 0, TEST_IO_TIMEOUT, nullptr), CURLM_OK);
+        ASSERT_EQ(cat_curl_multi_perform(multi, &running), CURLM_OK);
+    }
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_EQ(std::string(response.value, response.length), "OK");
+
+    cat_channel_t stop_silent;
+    ASSERT_EQ(cat_channel_create(&stop_silent, 1, sizeof(char), nullptr), &stop_silent);
+    DEFER(if (cat_channel_is_available(&stop_silent)) { cat_channel_close(&stop_silent); });
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_socket_t conn;
+        ASSERT_EQ(cat_socket_create(&conn, CAT_SOCKET_TYPE_TCP), &conn);
+        DEFER(if (cat_socket_is_available(&conn)) { cat_socket_close(&conn); });
+        if (!cat_socket_accept_ex(&server, &conn, TEST_IO_TIMEOUT)) {
+            return;
+        }
+        char token = 0;
+        (void) cat_channel_pop(&stop_silent, &token, 900);
+    });
+
+    bool progress_yielded = false;
+    CURL *timeout_ch = curl_easy_init();
+    ASSERT_NE(timeout_ch, nullptr);
+    DEFER(curl_easy_cleanup(timeout_ch));
+    ASSERT_EQ(curl_easy_setopt(timeout_ch, CURLOPT_URL, url.c_str()), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(timeout_ch, CURLOPT_PROXY, ""), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(timeout_ch, CURLOPT_TIMEOUT_MS, 60L), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(timeout_ch, CURLOPT_NOPROGRESS, 0L), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(timeout_ch, CURLOPT_XFERINFODATA, &progress_yielded), CURLE_OK);
+    ASSERT_EQ(curl_easy_setopt(timeout_ch, CURLOPT_XFERINFOFUNCTION,
+        +[](void *clientp, curl_off_t, curl_off_t, curl_off_t, curl_off_t) -> int {
+            bool *did_yield = static_cast<bool *>(clientp);
+            if (!*did_yield) {
+                *did_yield = true;
+                cat_time_msleep(100);
+            }
+            return 0;
+        }), CURLE_OK);
+
+    cat_msec_t start_ms = cat_time_msec();
+    CURLcode code = cat_curl_easy_perform(timeout_ch);
+    cat_msec_t elapsed_ms = cat_time_msec() - start_ms;
+    cat_channel_close(&stop_silent);
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(progress_yielded);
+    ASSERT_EQ(code, CURLE_OPERATION_TIMEDOUT);
+    ASSERT_LT(elapsed_ms, 600U);
+}
+
 #endif
