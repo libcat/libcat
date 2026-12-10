@@ -486,6 +486,10 @@ CAT_API cat_bool_t cat_socket_module_shutdown(void)
     return cat_true;
 }
 
+#ifdef CAT_OS_UNIX_LIKE
+#define CAT_SOCKET_MAX_INLINE_READS 32
+#endif
+
 CAT_API cat_bool_t cat_socket_runtime_init(void)
 {
     CAT_SOCKET_G(last_id) = 0;
@@ -495,6 +499,10 @@ CAT_API cat_bool_t cat_socket_runtime_init(void)
     CAT_SOCKET_G(options.tcp_keepalive_delay) = 60;
 
     RB_INIT(&CAT_SOCKET_G(internal_tree));
+#ifdef CAT_OS_UNIX_LIKE
+    CAT_SOCKET_G(inline_read_round) = 0;
+    CAT_SOCKET_G(inline_read_count) = 0;
+#endif
 
     return cat_true;
 }
@@ -3217,6 +3225,17 @@ static ssize_t cat_socket_internal_read_raw_ex(
     /* the kernel may report an address longer than the buffer that was offered, in which
      * case the reported length can not be handed back to the caller */
     const cat_socklen_t address_capacity = address_length != NULL ? *address_length : 0;
+    cat_bool_t skip_inline_read = cat_false;
+    if (timeout != 0) {
+        cat_event_round_t current_round = cat_event_get_round();
+        if (CAT_SOCKET_G(inline_read_round) != current_round) {
+            CAT_SOCKET_G(inline_read_round) = current_round;
+            CAT_SOCKET_G(inline_read_count) = 0;
+        } else if (unlikely(CAT_SOCKET_G(inline_read_count) >= CAT_SOCKET_MAX_INLINE_READS)) {
+            skip_inline_read = cat_true;
+            uv_update_time(&CAT_EVENT_G(loop));
+        }
+    }
     /* Notice: when IO is low/slow, this is de-optimization,
      * because recv usually returns EAGAIN error,
      * and there is an additional system call overhead */
@@ -3225,45 +3244,48 @@ static ssize_t cat_socket_internal_read_raw_ex(
         if (unlikely(fd == CAT_SOCKET_INVALID_FD)) {
             CAT_ASSERT(is_dgram && "only dgram fd creation is lazy");
         } else while (1) {
-            while (1) {
-                if (socket_i->flags & CAT_SOCKET_INTERNAL_FLAG_NOT_SOCK) {
-                    error = read(fd, buffer + nread, size - nread);
-                } else if (!is_dgram) {
-                    error = recv(fd, buffer + nread, size - nread, 0);
-                } else {
-                    error = recvfrom(fd, buffer, size, 0, address, address_length);
-                }
-                if (error >= 0 && is_dgram && address_length != NULL) {
-                    cat_socket_clamp_address_length(address_length, address_capacity);
-                }
-                if (error < 0) {
-                    if (likely(cat_sys_errno == EAGAIN)) {
-                        break;
+            if (likely(!skip_inline_read)) {
+                while (1) {
+                    if (socket_i->flags & CAT_SOCKET_INTERNAL_FLAG_NOT_SOCK) {
+                        error = read(fd, buffer + nread, size - nread);
+                    } else if (!is_dgram) {
+                        error = recv(fd, buffer + nread, size - nread, 0);
+                    } else {
+                        error = recvfrom(fd, buffer, size, 0, address, address_length);
                     }
-                    if (unlikely(cat_sys_errno == EINTR)) {
-                        continue;
+                    if (error >= 0 && is_dgram && address_length != NULL) {
+                        cat_socket_clamp_address_length(address_length, address_capacity);
                     }
-                    if (unlikely(cat_sys_errno == ENOTSOCK)) {
-                        socket_i->flags |= CAT_SOCKET_INTERNAL_FLAG_NOT_SOCK;
-                        continue;
+                    if (error < 0) {
+                        if (likely(cat_sys_errno == EAGAIN)) {
+                            break;
+                        }
+                        if (unlikely(cat_sys_errno == EINTR)) {
+                            continue;
+                        }
+                        if (unlikely(cat_sys_errno == ENOTSOCK)) {
+                            socket_i->flags |= CAT_SOCKET_INTERNAL_FLAG_NOT_SOCK;
+                            continue;
+                        }
+                        error = cat_translate_sys_error(cat_sys_errno);
+                        goto _error;
                     }
-                    error = cat_translate_sys_error(cat_sys_errno);
-                    goto _error;
+                    if (once) {
+                        nread = (size_t) error;
+                        goto _out;
+                    }
+                    nread += error;
+                    if (nread == size) {
+                        goto _out;
+                    }
+                    if (error == 0) {
+                        error = CAT_ECONNRESET;
+                        goto _error;
+                    }
+                    break; /* next call must be EAGAIN */
                 }
-                if (once) {
-                    nread = (size_t) error;
-                    goto _out;
-                }
-                nread += error;
-                if (nread == size) {
-                    goto _out;
-                }
-                if (error == 0) {
-                    error = CAT_ECONNRESET;
-                    goto _error;
-                }
-                break; /* next call must be EAGAIN */
             }
+            skip_inline_read = cat_false;
             if (is_udg) {
                 error = cat_socket_internal_udg_wait_readable(socket_i, fd, timeout);
                 if (unlikely(error != 0)) {
@@ -3355,13 +3377,24 @@ static ssize_t cat_socket_internal_read_raw_ex(
         }
     }
 
+    return (ssize_t) nread;
+
 #ifdef CAT_OS_UNIX_LIKE
     _out:
+    {
+        cat_event_round_t current_round = cat_event_get_round();
+        if (CAT_SOCKET_G(inline_read_round) != current_round) {
+            CAT_SOCKET_G(inline_read_round) = current_round;
+            CAT_SOCKET_G(inline_read_count) = 1;
+        } else {
+            CAT_SOCKET_G(inline_read_count)++;
+        }
+    }
     if (commit_length != NULL && nread != 0) {
         *commit_length += nread;
     }
-#endif
     return (ssize_t) nread;
+#endif
 
     _error:
     if (error == CAT_ECANCELED) {

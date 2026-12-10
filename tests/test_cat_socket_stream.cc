@@ -15,6 +15,7 @@
  */
 
 #include "test.h"
+#include <atomic>
 
 TEST(cat_socket, close_cancels_localhost_lookup)
 {
@@ -495,4 +496,115 @@ TEST(cat_socket, a_failed_async_write_keeps_the_request_with_the_stream)
     ASSERT_TRUE(cat_socket_close(&connection));
     ASSERT_TRUE(cat_socket_close(&client));
     ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+}
+
+TEST(cat_socket, continuous_inline_recv_does_not_starve_timers)
+{
+    cat_socket_t server, connection;
+    ASSERT_EQ(cat_socket_create(&server, CAT_SOCKET_TYPE_TCP4), &server);
+    DEFER(cat_socket_close(&server));
+    ASSERT_TRUE(cat_socket_bind_to(&server, CAT_STRL(TEST_LISTEN_IPV4), 0));
+    ASSERT_TRUE(cat_socket_listen(&server, TEST_SERVER_BACKLOG));
+
+    struct flood_writer_context {
+        int port;
+        std::atomic<bool> prefilled{false};
+    } writer_ctx;
+    writer_ctx.port = cat_socket_get_sock_port(&server);
+    ASSERT_GT(writer_ctx.port, 0);
+
+    uv_thread_cb writer_entry = [](void *arg) {
+        flood_writer_context *ctx = static_cast<flood_writer_context *>(arg);
+        cat_os_socket_t raw_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        if (raw_fd == CAT_OS_INVALID_SOCKET) {
+            ctx->prefilled.store(true, std::memory_order_release);
+            return;
+        }
+        sockaddr_in addr = {};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(ctx->port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        if (connect(raw_fd, reinterpret_cast<const sockaddr *>(&addr), sizeof(addr)) != 0) {
+#ifdef CAT_OS_WIN
+            closesocket(raw_fd);
+#else
+            close(raw_fd);
+#endif
+            ctx->prefilled.store(true, std::memory_order_release);
+            return;
+        }
+        char chunk[32768];
+        memset(chunk, 'A', sizeof(chunk));
+        int send_flags = 0;
+#ifdef MSG_NOSIGNAL
+        send_flags = MSG_NOSIGNAL;
+#endif
+        // Pre-fill two 32 KiB chunks before releasing the consumer.
+        for (int i = 0; i < 2; i++) {
+#ifdef CAT_OS_WIN
+            (void) send(raw_fd, chunk, static_cast<int>(sizeof(chunk)), send_flags);
+#else
+            (void) send(raw_fd, chunk, sizeof(chunk), send_flags);
+#endif
+        }
+        ctx->prefilled.store(true, std::memory_order_release);
+
+        const uint64_t deadline_ns = uv_hrtime() + UINT64_C(220) * 1000 * 1000;
+        while (uv_hrtime() < deadline_ns) {
+#ifdef CAT_OS_WIN
+            int n = send(raw_fd, chunk, static_cast<int>(sizeof(chunk)), send_flags);
+#else
+            ssize_t n = send(raw_fd, chunk, sizeof(chunk), send_flags);
+#endif
+            if (n <= 0) {
+                break;
+            }
+        }
+#ifdef CAT_OS_WIN
+        closesocket(raw_fd);
+#else
+        close(raw_fd);
+#endif
+    };
+
+    uv_thread_t writer_thread;
+    ASSERT_EQ(uv_thread_create(&writer_thread, writer_entry, &writer_ctx), 0);
+    bool thread_joined = false;
+    DEFER(if (!thread_joined) { uv_thread_join(&writer_thread); });
+
+    ASSERT_EQ(cat_socket_create(&connection, CAT_SOCKET_TYPE_TCP), &connection);
+    DEFER(if (cat_socket_is_available(&connection)) { cat_socket_close(&connection); });
+    ASSERT_TRUE(cat_socket_accept_ex(&server, &connection, TEST_IO_TIMEOUT));
+
+    while (!writer_ctx.prefilled.load(std::memory_order_acquire)) {
+        cat_time_msleep(1);
+    }
+    ASSERT_EQ(cat_poll_one(cat_socket_get_fd(&connection), POLLIN, nullptr, TEST_IO_TIMEOUT), CAT_RET_OK);
+
+    const uint64_t start_ns = uv_hrtime();
+    uint64_t timer_elapsed_ms = UINT64_MAX;
+    wait_group wg;
+    co([&] {
+        wg++;
+        DEFER(wg--);
+        cat_time_msleep(20);
+        timer_elapsed_ms = (uv_hrtime() - start_ns) / (1000 * 1000);
+    });
+
+    char buffer[256];
+    size_t total_read = 0;
+    while (true) {
+        ssize_t n = cat_socket_recv_ex(&connection, buffer, sizeof(buffer), TEST_IO_TIMEOUT);
+        if (n <= 0) {
+            ASSERT_EQ(n, 0);
+            break;
+        }
+        total_read += static_cast<size_t>(n);
+    }
+
+    uv_thread_join(&writer_thread);
+    thread_joined = true;
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+    ASSERT_GT(total_read, 65536U);
+    ASSERT_LT(timer_elapsed_ms, 140U);
 }
