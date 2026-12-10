@@ -627,3 +627,66 @@ TEST(cat_time, wait_start_does_not_deduct_prior_cpu_work)
 
     ASSERT_GT(timeout, 10);
 }
+
+TEST(cat_time, cpu_work_after_timer_does_not_delay_other_timers)
+{
+    ASSERT_TRUE(cat_coroutine_wait_all());
+    cat_nsec_t burner_end = 0;
+    cat_msec_t post_burner_elapsed = -1;
+
+    /* Arm a 300ms timer, then burn 350ms inside a 10ms timeout callback so real
+     * time passes 300ms while loop->time stays near 10ms */
+    co([&] {
+        ASSERT_EQ(cat_time_msleep(300), 0);
+        ASSERT_GT(burner_end, 0);
+        post_burner_elapsed = time_elapsed_msec(burner_end);
+    });
+
+    cat_time_timeout_t *burner = cat_time_timeout_init([](cat_time_timeout_t *timer, cat_data_t *data) {
+        (void) timer;
+        cat_sys_usleep(350 * 1000);
+        *static_cast<cat_nsec_t *>(data) = cat_time_nsec();
+    }, &burner_end, 10);
+    ASSERT_NE(burner, nullptr);
+    DEFER(cat_time_timeout_close(burner); cat_time_delay(0));
+
+    ASSERT_TRUE(cat_coroutine_wait_all());
+    /* Without refreshing loop->time before polling, the 300ms timer sleeps an
+     * extra ~290ms after burner returns instead of firing on the immediate poll */
+    ASSERT_GE(post_burner_elapsed, 0);
+    ASSERT_LT(post_burner_elapsed, 200);
+}
+
+TEST(cat_time, same_round_zero_delay_does_not_block_expired_timer)
+{
+    ASSERT_TRUE(cat_coroutine_wait_all());
+    cat_event_round_t r0 = cat_event_get_round();
+    cat_event_round_t ta_round = 0;
+    cat_event_round_t tc_round = 0;
+
+    co([&] {
+        ASSERT_EQ(cat_time_msleep(25), 0);
+        ta_round = cat_event_get_round();
+    });
+
+    cat_time_timeout_t *kick = cat_time_timeout_init(timeout_noop, nullptr, 1);
+    ASSERT_NE(kick, nullptr);
+    DEFER(cat_time_timeout_close(kick); cat_time_delay(0));
+
+    ASSERT_NE(cat_event_io_defer_task_create([](cat_event_io_defer_task_t *task, cat_data_t *data) {
+        auto *out_tc_round = static_cast<cat_event_round_t *>(data);
+        cat_event_io_defer_task_close(task);
+        /* Runs in the check phase of round r0 + 1: arm a same-round 0ms timer
+         * whose deadline is earlier than the 25ms timer, then advance real time
+         * past 25ms before uv__run_timers runs */
+        co([out_tc_round] {
+            ASSERT_EQ(cat_time_delay(0), CAT_RET_OK);
+            *out_tc_round = cat_event_get_round();
+        });
+        cat_sys_usleep(35 * 1000);
+    }, &tc_round), nullptr);
+
+    ASSERT_TRUE(cat_coroutine_wait_all());
+    ASSERT_EQ(ta_round, r0 + 1);
+    ASSERT_EQ(tc_round, r0 + 2);
+}
