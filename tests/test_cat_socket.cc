@@ -2036,12 +2036,19 @@ TEST(cat_socket, send_big_file)
     #endif
         );
         ASSERT_NE(file, nullptr);
-        DEFER(fclose(file));
         DEFER(remove_file(random_filename.c_str()));
+        DEFER({
+            if (file != nullptr) {
+                fclose(file);
+            }
+        });
         for (int n = 0; n < repeat; n++) {
             ssize_t nwrite = fwrite(random_bytes.c_str(), sizeof(char), random_bytes.length(), file);
             ASSERT_EQ(nwrite, random_bytes.length());
         }
+        FILE *closed_file = file;
+        file = nullptr;
+        ASSERT_EQ(fclose(closed_file), 0);
 
         wait_group wg;
         /** send should be in another coroutine, otherwise,
