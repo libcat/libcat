@@ -321,6 +321,30 @@ CAT_API cat_bool_t cat_coroutine_wakeup_register(uv_async_t *handle)
     return cat_true;
 }
 
+CAT_API void cat_coroutine_fork(void)
+{
+    cat_queue_t *queue = &CAT_COROUTINE_G(wakeup_queue);
+    uv_async_t *handle = CAT_COROUTINE_G(wakeup_handle);
+    int error;
+
+    if (uv_mutex_trylock(&CAT_COROUTINE_G(wakeup_lock)) == 0) {
+        uv_mutex_unlock(&CAT_COROUTINE_G(wakeup_lock));
+        uv_mutex_destroy(&CAT_COROUTINE_G(wakeup_lock));
+    } else {
+        memset(&CAT_COROUTINE_G(wakeup_lock), 0, sizeof(CAT_COROUTINE_G(wakeup_lock)));
+    }
+    error = uv_mutex_init(&CAT_COROUTINE_G(wakeup_lock));
+    if (unlikely(error != 0)) {
+        CAT_CORE_ERROR_WITH_REASON(COROUTINE, error, "Coroutine wakeup lock re-init failed");
+    }
+
+    /* uv_loop_fork() clears the async pending flag, so re-arm the handle for
+     * wakes that were queued before fork() */
+    if (!cat_queue_empty(queue) && handle != NULL) {
+        (void) uv_async_send(handle);
+    }
+}
+
 CAT_API cat_bool_t cat_coroutine_module_init(void)
 {
     CAT_GLOBALS_REGISTER(cat_coroutine);

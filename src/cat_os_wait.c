@@ -23,6 +23,7 @@
  * API is the same on every platform. */
 #ifdef CAT_OS_UNIX_LIKE
 
+#include "cat_coroutine.h"
 #include "cat_signal.h"
 #include "cat_event.h"
 #include "cat_time.h"
@@ -392,7 +393,16 @@ CAT_API cat_pid_t cat_os_wait4_ex(cat_pid_t pid, int *status, int options, struc
 
 CAT_API cat_pid_t cat_os_fork(void)
 {
-    cat_pid_t pid = fork();
+    cat_bool_t locked = cat_globals_available() && CAT_COROUTINE_G(current) != NULL;
+    cat_pid_t pid;
+
+    if (locked) {
+        uv_mutex_lock(&CAT_COROUTINE_G(wakeup_lock));
+    }
+    pid = fork();
+    if (pid != 0 && locked) {
+        uv_mutex_unlock(&CAT_COROUTINE_G(wakeup_lock));
+    }
     if (pid == 0) {
         /* in the child: rebuild the event loop, so that the libuv handles work */
         cat_event_fork();

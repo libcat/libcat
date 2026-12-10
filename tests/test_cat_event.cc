@@ -18,6 +18,7 @@
  */
 
 #include "test.h"
+#include "cat_thread_sync.h"
 
 #ifndef CAT_OS_WIN
 TEST(cat_event, fork)
@@ -1789,4 +1790,143 @@ TEST(cat_event, fork_inside_process_exit_callback_delivers_remaining_reaped_exit
     ASSERT_TRUE(WIFEXITED(wstatus));
     ASSERT_EQ(WEXITSTATUS(wstatus), 0);
 }
+
+namespace {
+
+void test_fork_wake_thread(void *arg)
+{
+    cat_coroutine_wake(static_cast<cat_coroutine_t *>(arg));
+}
+
+} // namespace
+
+TEST(cat_event, fork_with_queued_cross_thread_wake_recovers_in_child)
+{
+#ifdef CAT_COROUTINE_USE_THREAD_CONTEXT
+    SKIP_IF_(1, "Unable to test fork with thread-context");
+#endif
+    SKIP_IF_TSAN("ThreadSanitizer does not support fork with threads");
+#ifndef CAT_THREAD_SAFE
+    SKIP_IF_(1, "Requires thread-safe build");
+#endif
+
+    ASSERT_TRUE(cat_coroutine_wait_all());
+    cat_pid_t outer_pid = fork();
+    SKIP_IF_(outer_pid < 0, "Fork failed");
+
+    if (outer_pid == 0) {
+        cat_event_fork();
+
+        int wake_count = 0;
+        cat_coroutine_t *sibling = co([&] {
+            for (int round = 0; round < 2; round++) {
+                (void) cat_time_delay(CAT_TIMEOUT_FOREVER);
+                wake_count++;
+            }
+        });
+
+        /* Queue a cross-thread wake without yielding to drain wakeup_queue yet */
+        uv_thread_t parent_waker;
+        if (uv_thread_create(&parent_waker, test_fork_wake_thread, sibling) != 0) {
+            _exit(2);
+        }
+        (void) uv_thread_join(&parent_waker);
+
+        cat_pid_t inner_pid = cat_os_fork();
+        if (inner_pid == 0) {
+            alarm(3);
+            if (cat_time_delay(10) != CAT_RET_OK) {
+                _exit(3);
+            }
+            if (wake_count != 1) {
+                /* Pre-fork cross-thread wake must still be delivered in the child */
+                _exit(10);
+            }
+            uv_thread_t child_waker;
+            if (uv_thread_create(&child_waker, test_fork_wake_thread, sibling) != 0) {
+                _exit(4);
+            }
+            (void) uv_thread_join(&child_waker);
+            if (cat_time_delay(15) != CAT_RET_OK) {
+                _exit(5);
+            }
+            if (wake_count != 2) {
+                /* Post-fork cross-thread wake must also be delivered in the child */
+                _exit(20);
+            }
+            _exit(0);
+        }
+
+        (void) cat_time_delay(15);
+        if (inner_pid < 0 || wake_count != 1) {
+            _exit(6);
+        }
+        cat_coroutine_resume(sibling, nullptr, nullptr);
+        (void) cat_coroutine_wait_all();
+        int inner_status = 0;
+        if (waitpid(inner_pid, &inner_status, 0) != inner_pid) {
+            _exit(7);
+        }
+        if (!WIFEXITED(inner_status)) {
+            _exit(8);
+        }
+        _exit(WEXITSTATUS(inner_status));
+    }
+
+    int wstatus = 0;
+    ASSERT_EQ(waitpid(outer_pid, &wstatus, 0), outer_pid);
+    ASSERT_TRUE(WIFEXITED(wstatus));
+    ASSERT_EQ(WEXITSTATUS(wstatus), 0);
+}
+
+#ifdef CAT_THREAD_SAFE
+TEST(cat_event, fork_delivers_cross_thread_wake_queued_before_fork)
+{
+#ifdef CAT_COROUTINE_USE_THREAD_CONTEXT
+    SKIP_IF_(1, "Unable to test fork with thread-context");
+#endif
+    SKIP_IF_TSAN("ThreadSanitizer does not support fork with threads");
+
+    ASSERT_TRUE(cat_coroutine_wait_all());
+
+    static cat_thread_wait_t wait;
+    static int state; /* 0: waiting, 1: woken, 2: failed */
+    state = 0;
+    ASSERT_TRUE(cat_thread_wait_init(&wait));
+
+    co([] {
+        state = cat_thread_wait_park(&wait, 1000) ? 1 : 2;
+    });
+    ASSERT_EQ(state, 0);
+
+    uv_thread_t poster;
+    ASSERT_EQ(uv_thread_create(&poster, [](void *arg) {
+        (void) cat_thread_wait_wake(static_cast<cat_thread_wait_t *>(arg));
+    }, &wait), 0);
+    ASSERT_EQ(uv_thread_join(&poster), 0);
+
+    cat_pid_t pid = cat_os_fork();
+    ASSERT_GE(pid, 0);
+    if (pid == 0) {
+        alarm(5);
+        for (int i = 0; i < 300 && state == 0; i++) {
+            (void) cat_time_delay(10);
+        }
+        _exit(state == 1 ? 0 : (state == 0 ? 10 : 11));
+    }
+
+    for (int i = 0; i < 300 && state == 0; i++) {
+        (void) cat_time_delay(10);
+    }
+    EXPECT_EQ(state, 1);
+
+    int status = 0;
+    ASSERT_EQ(waitpid(pid, &status, 0), pid);
+    ASSERT_TRUE(WIFEXITED(status));
+    EXPECT_EQ(WEXITSTATUS(status), 0);
+
+    ASSERT_TRUE(cat_coroutine_wait_all());
+    cat_thread_wait_destroy(&wait);
+}
+#endif
 #endif

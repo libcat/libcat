@@ -364,9 +364,13 @@ CAT_API void cat_coroutine_wake(cat_coroutine_t *coroutine); CAT_INTERNAL
  * calls this. */
 CAT_API void cat_coroutine_run_wakeups(void); CAT_INTERNAL
 /* A coroutine that parks without a handle of its own holds the wakeup handle
- * open between these calls, so the loop can not report a deadlock. */
+ * open between these calls, so the loop can not report a deadlock. Across
+ * fork(), a coroutine that is still parked for another thread keeps that
+ * reference in the child */
 CAT_API void cat_coroutine_park_begin(void); CAT_INTERNAL
 CAT_API void cat_coroutine_park_end(void); CAT_INTERNAL
+/* Reinitialize wakeup_lock and re-arm wakeup_handle for queued wakes after fork */
+CAT_API void cat_coroutine_fork(void); CAT_INTERNAL
 CAT_API void cat_coroutine_notify_all(void); CAT_INTERNAL
 
 /* special */
