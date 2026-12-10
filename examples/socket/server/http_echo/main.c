@@ -47,12 +47,14 @@ static cat_data_t *echo_server_handle_connection(cat_data_t *data)
             if (unlikely(n <= 0)) {
                 goto _close;
             }
+            const char *p = read_buffer + total_bytes;
+            const char *pe = p + (size_t) n;
             total_bytes += (size_t) n;
             if (unlikely(total_bytes == HTTP_REQUEST_MAX_LENGTH)) {
                 goto _error;
             }
             while (1) {
-                if (!cat_http_parser_execute(&parser, read_buffer, n)) {
+                if (!cat_http_parser_execute(&parser, p, (size_t) (pe - p))) {
                     goto _error;
                 }
                 if (cat_http_parser_get_event(&parser) == CAT_HTTP_PARSER_EVENT_BODY) {
@@ -60,9 +62,12 @@ static cat_data_t *echo_server_handle_connection(cat_data_t *data)
                         body_begin = cat_http_parser_get_data(&parser);
                     }
                     body_length += cat_http_parser_get_data_length(&parser);
-                } else {
+                }
+                if (cat_http_parser_is_completed(&parser) || pe == p ||
+                    cat_http_parser_get_event(&parser) == CAT_HTTP_PARSER_EVENT_NONE) {
                     break;
                 }
+                p += cat_http_parser_get_parsed_length(&parser);
             }
             if (cat_http_parser_is_completed(&parser)) {
                 if (body_length == 0) {
@@ -81,6 +86,7 @@ static cat_data_t *echo_server_handle_connection(cat_data_t *data)
                         goto _error;
                     }
                     (void) cat_socket_send(connection, response, strlen(response));
+                    cat_free(response);
                 }
                 break;
             }
