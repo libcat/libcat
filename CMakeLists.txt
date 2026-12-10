@@ -468,9 +468,12 @@ if (1)
     set(uv_dir "deps/libuv")
 
     set(uv_sources
+        ${uv_dir}/src/alloc.c
+        ${uv_dir}/src/fs-common.c
         ${uv_dir}/src/fs-poll.c
         ${uv_dir}/src/idna.c
         ${uv_dir}/src/inet.c
+        ${uv_dir}/src/net-common.c
         ${uv_dir}/src/random.c
         ${uv_dir}/src/strscpy.c
         ${uv_dir}/src/strtok.c
