@@ -111,7 +111,7 @@ int main(int argc, char **argv)
     int threads = cpus > 0 ? (int) cpus : 1;
     struct mandel_view_s view;
     uint32_t *image = NULL;
-    struct mandel_pool_s pool;
+    struct mandel_pool_s pool = { 0 };
     cat_atomic_uint64_t generation;
     SDL_Window *window = NULL;
     SDL_Renderer *renderer = NULL;

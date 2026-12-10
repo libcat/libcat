@@ -191,6 +191,7 @@ int main(int argc, char **argv)
     struct mandel_job_s *jobs = NULL;
     cat_shm_t *shm = NULL;
     cat_thannel_t thannel;
+    int thannel_ready = 0;
     struct timespec started;
     struct timespec ended;
     double elapsed;
@@ -227,37 +228,6 @@ int main(int argc, char **argv)
         return 2;
     }
 
-    image_size = (size_t) width * (size_t) height * sizeof(*image);
-    if (queue_batch) {
-        /* the threads draw into one mapping, which a process could share too */
-        shm = cat_shm_create_anonymous(image_size);
-        if (shm == NULL) {
-            fprintf(stderr, "shared image failed: %s\n", cat_get_last_error_message());
-            return 1;
-        }
-        image = (uint32_t *) cat_shm_get_address(shm);
-    } else {
-        image = (uint32_t *) cat_sys_malloc(image_size);
-        if (image == NULL) {
-            fprintf(stderr, "out of memory for a %dx%d image\n", width, height);
-            return 1;
-        }
-    }
-
-    if (verify) {
-        threads = cpus > 0 ? (int) cpus : 1;
-        reference = (uint32_t *) cat_sys_malloc(image_size);
-        if (reference == NULL) {
-            fprintf(stderr, "out of memory for the reference image\n");
-            if (shm != NULL) {
-                cat_shm_detach(shm);
-            } else {
-                cat_sys_free(image);
-            }
-            return 1;
-        }
-    }
-
     if (!cat_init_all() || !cat_thread_register_main(&main_thread)) {
         fprintf(stderr, "runtime init failed: %s\n", cat_get_last_error_message());
         exit_code = 1;
@@ -267,6 +237,35 @@ int main(int argc, char **argv)
         fprintf(stderr, "run failed: %s\n", cat_get_last_error_message());
         exit_code = 1;
         goto _exit;
+    }
+
+    image_size = (size_t) width * (size_t) height * sizeof(*image);
+    if (queue_batch) {
+        /* the threads draw into one mapping, which a process could share too */
+        shm = cat_shm_create_anonymous(image_size);
+        if (shm == NULL) {
+            fprintf(stderr, "shared image failed: %s\n", cat_get_last_error_message());
+            exit_code = 1;
+            goto _exit;
+        }
+        image = (uint32_t *) cat_shm_get_address(shm);
+    } else {
+        image = (uint32_t *) cat_sys_malloc(image_size);
+        if (image == NULL) {
+            fprintf(stderr, "out of memory for a %dx%d image\n", width, height);
+            exit_code = 1;
+            goto _exit;
+        }
+    }
+
+    if (verify) {
+        threads = cpus > 0 ? (int) cpus : 1;
+        reference = (uint32_t *) cat_sys_malloc(image_size);
+        if (reference == NULL) {
+            fprintf(stderr, "out of memory for the reference image\n");
+            exit_code = 1;
+            goto _exit;
+        }
     }
 
     jobs = (struct mandel_job_s *) cat_sys_malloc((size_t) threads * sizeof(*jobs));
@@ -295,6 +294,7 @@ int main(int argc, char **argv)
             exit_code = 1;
             goto _exit;
         }
+        thannel_ready = 1;
     }
 
     (void) clock_gettime(CLOCK_MONOTONIC, &started);
@@ -399,7 +399,7 @@ int main(int argc, char **argv)
     }
 
 _exit:
-    if (queue_batch) {
+    if (thannel_ready) {
         cat_thannel_cleanup(&thannel);
     }
     if (shm != NULL) {

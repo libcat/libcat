@@ -412,6 +412,7 @@ int main(int argc, char **argv)
     real_t *result = NULL;
     struct gemm_job_s *jobs = NULL;
     cat_thannel_t thannel;
+    int thannel_ready = 0;
     cat_shm_t *shm = NULL;
     struct gemm_futex_queue_s *queue = NULL;
     double started;
@@ -501,6 +502,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "thannel failed: %s\n", cat_get_last_error_message());
             goto _exit;
         }
+        thannel_ready = 1;
     }
 
     if (mode == GEMM_MODE_FUTEX) {
@@ -598,7 +600,7 @@ _join:
     }
 
 _exit:
-    if (mode != GEMM_MODE_STATIC && mode != GEMM_MODE_FUTEX) {
+    if (thannel_ready) {
         cat_thannel_cleanup(&thannel);
     }
     if (shm != NULL) {
