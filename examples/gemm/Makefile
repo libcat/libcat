@@ -12,11 +12,16 @@ OPENSSL_LIBS := $(shell test -d /opt/homebrew/opt/openssl && echo -L/opt/homebre
 # POSIX and GNU feature macros hide fd_set and other BSD names on Darwin
 PLATFORM_DEFS := -D_FILE_OFFSET_BITS=64
 PLATFORM_LIBS := -lpthread -lm
-else
+else ifeq ($(UNAME),Linux)
 OPENSSL_CFLAGS :=
 OPENSSL_LIBS := -lssl -lcrypto
 PLATFORM_DEFS := -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -D_LARGEFILE_SOURCE -D_POSIX_C_SOURCE=200112
 PLATFORM_LIBS := -ldl -pthread -lm
+else
+OPENSSL_CFLAGS := $(shell test -d /usr/local/include && echo -I/usr/local/include)
+OPENSSL_LIBS := $(shell test -d /usr/local/lib && echo -L/usr/local/lib) -lssl -lcrypto
+PLATFORM_DEFS := -D_FILE_OFFSET_BITS=64
+PLATFORM_LIBS := -pthread -lm
 endif
 
 CC ?= cc
@@ -33,8 +38,8 @@ main: main.c $(LIBCAT)
 	$(CC) $(CFLAGS) $(DEFS) $(INCS) -o $@ main.c $(LIBS)
 
 $(LIBCAT):
-	cmake -S ../.. -B $(BUILD) -DCMAKE_BUILD_TYPE=Release -DLIBCAT_USE_THREAD_KEY=1
-	cmake --build $(BUILD) --target cat -- -j$$(nproc)
+	cmake -S ../.. -B $(BUILD) -DCMAKE_BUILD_TYPE=Release -DLIBCAT_USE_THREAD_KEY=1 -DLIBCAT_BUILD_TESTS=OFF
+	cmake --build $(BUILD) --target cat -j
 
 clean:
 	rm -f main

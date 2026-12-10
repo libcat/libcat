@@ -20,11 +20,17 @@ LIBCAT_VCPKG_ROOT = $(VCPKG_ROOT)
 VCPKG = $(LIBCAT_VCPKG_ROOT)\installed\x64-windows
 
 !IFNDEF LIBCAT
-!IF EXIST("$(BUILD)\Release\cat.lib")
-LIBCAT = $(BUILD)\Release\cat.lib
-!ELSE
+!IF EXIST("$(BUILD)\cat.lib")
 LIBCAT = $(BUILD)\cat.lib
+!ELSE
+LIBCAT = $(BUILD)\Release\cat.lib
 !ENDIF
+!ENDIF
+
+!IF EXIST("$(VCPKG)\lib\zlib.lib")
+ZLIB_LIBS = $(VCPKG)\lib\zlib.lib
+!ELSE
+ZLIB_LIBS = $(VCPKG)\lib\libz.lib
 !ENDIF
 
 !IF EXIST("$(VCPKG)\lib\SDL3.lib")
@@ -39,7 +45,7 @@ CC = cl
 CFLAGS = /nologo /O2 /MD /W3 /std:c11 /utf-8 /DNDEBUG /D_CRT_SECURE_NO_WARNINGS /wd5287
 DEFS = /DHAVE_LIBCAT=1 /DCAT_USE_THREAD_KEY=1 /DCAT_HAVE_OPENSSL=1
 INCS = /I..\..\include /I..\..\deps\libuv\include /I..\msvc /I"$(VCPKG)\include"
-COMMON_LIBS = $(LIBCAT) $(VCPKG)\lib\zlib.lib $(VCPKG)\lib\libssl.lib \
+COMMON_LIBS = $(LIBCAT) $(ZLIB_LIBS) $(VCPKG)\lib\libssl.lib \
               $(VCPKG)\lib\libcrypto.lib ws2_32.lib iphlpapi.lib userenv.lib \
               psapi.lib user32.lib advapi32.lib ole32.lib shell32.lib \
               dbghelp.lib synchronization.lib crypt32.lib
@@ -55,14 +61,15 @@ main-gui.exe: main-gui.c mandel.h png.h pool.h $(LIBCAT)
 redist:
     -copy /y "$(VCPKG)\bin\libssl-3-x64.dll" . >nul
     -copy /y "$(VCPKG)\bin\libcrypto-3-x64.dll" . >nul
-    -copy /y "$(VCPKG)\bin\zlib1.dll" . >nul
-    -copy /y "$(VCPKG)\bin\SDL3.dll" . >nul
+    -if exist "$(VCPKG)\bin\zlib1.dll" copy /y "$(VCPKG)\bin\zlib1.dll" . >nul
+    -if exist "$(VCPKG)\bin\libz.dll" copy /y "$(VCPKG)\bin\libz.dll" . >nul
+    -if exist "$(VCPKG)\bin\SDL3.dll" copy /y "$(VCPKG)\bin\SDL3.dll" . >nul
 
 $(LIBCAT):
-    cmake -S ..\.. -B $(BUILD) -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release \
+    cmake -S ..\.. -B $(BUILD) -A x64 -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE=$(LIBCAT_VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake \
         -DLIBCAT_USE_THREAD_KEY=1 -DLIBCAT_BUILD_TESTS=OFF
     cmake --build $(BUILD) --target cat --config Release
 
 clean:
-    -del /q main.exe main-gui.exe main.obj main-gui.obj main.lib main-gui.lib main.exp main-gui.exp libssl-3-x64.dll libcrypto-3-x64.dll zlib1.dll SDL3.dll
+    -del /q main.exe main-gui.exe main.obj main-gui.obj main.lib main-gui.lib main.exp main-gui.exp libssl-3-x64.dll libcrypto-3-x64.dll zlib1.dll libz.dll SDL3.dll

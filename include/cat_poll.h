@@ -26,6 +26,7 @@ extern "C" {
 
 #ifdef CAT_OS_UNIX_LIKE
 #include <sys/types.h>
+#include <sys/select.h>
 #include <poll.h>
 #endif
 

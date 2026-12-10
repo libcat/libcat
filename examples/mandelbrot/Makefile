@@ -14,11 +14,16 @@ OPENSSL_LIBS := $(shell test -d /opt/homebrew/opt/openssl && echo -L/opt/homebre
 # POSIX and GNU feature macros hide fd_set and other BSD names on Darwin
 PLATFORM_DEFS := -D_FILE_OFFSET_BITS=64
 PLATFORM_LIBS := -lpthread -lm
-else
+else ifeq ($(UNAME),Linux)
 OPENSSL_CFLAGS :=
 OPENSSL_LIBS := -lssl -lcrypto
 PLATFORM_DEFS := -D_FILE_OFFSET_BITS=64 -D_GNU_SOURCE -D_LARGEFILE_SOURCE -D_POSIX_C_SOURCE=200112
 PLATFORM_LIBS := -ldl -pthread -lm
+else
+OPENSSL_CFLAGS := $(shell test -d /usr/local/include && echo -I/usr/local/include)
+OPENSSL_LIBS := $(shell test -d /usr/local/lib && echo -L/usr/local/lib) -lssl -lcrypto
+PLATFORM_DEFS := -D_FILE_OFFSET_BITS=64
+PLATFORM_LIBS := -pthread -lm
 endif
 
 CC ?= cc
@@ -27,9 +32,12 @@ CFLAGS += -std=gnu11 -Wall -Wextra
 DEFS := -DHAVE_LIBCAT=1 -DCAT_USE_THREAD_KEY=1 -DCAT_HAVE_CURL=1 -DCAT_HAVE_OPENSSL=1 \
     -DCAT_HAVE_PQ=1 $(PLATFORM_DEFS)
 INCS := -I../../include -I../../deps/libuv/include $(OPENSSL_CFLAGS) -I.
-# libquadmath exists only where the compiler has __float128, which is x86 only
-QUAD := $(shell printf 'int main(void){__float128 x = 0; return (int) x;}' | \
+# libquadmath exists only where the compiler has __float128 and quadmath.h
+QUAD := $(shell printf '#include <quadmath.h>\nint main(void){__float128 x = 0; return (int) x;}' | \
     $(CC) -x c - -o /dev/null -lquadmath 2>/dev/null && echo -lquadmath)
+ifeq ($(QUAD),)
+DEFS += -DMANDEL_HAVE_QUAD=0
+endif
 LIBS := $(LIBCAT) $(PLATFORM_LIBS) -lz $(QUAD) $(OPENSSL_LIBS)
 
 SDL3_CFLAGS := $(shell pkg-config --cflags sdl3 2>/dev/null)
@@ -46,8 +54,8 @@ main-gui: main-gui.c $(HEADERS) $(LIBCAT)
 	$(CC) $(CFLAGS) $(DEFS) $(INCS) $(SDL3_CFLAGS) -o $@ main-gui.c $(LIBS) $(SDL3_LIBS)
 
 $(LIBCAT):
-	cmake -S ../.. -B $(BUILD) -DCMAKE_BUILD_TYPE=Release -DLIBCAT_USE_THREAD_KEY=1
-	cmake --build $(BUILD) --target cat -- -j$$(nproc)
+	cmake -S ../.. -B $(BUILD) -DCMAKE_BUILD_TYPE=Release -DLIBCAT_USE_THREAD_KEY=1 -DLIBCAT_BUILD_TESTS=OFF
+	cmake --build $(BUILD) --target cat -j
 
 clean:
 	rm -f main main-gui

@@ -28,7 +28,16 @@
 #include <stdint.h>
 #include <stdio.h>
 
-#if defined(__SIZEOF_FLOAT128__) && __SIZEOF_FLOAT128__ == 16
+#ifndef MANDEL_HAVE_QUAD
+#if defined(__SIZEOF_FLOAT128__) && __SIZEOF_FLOAT128__ == 16 && \
+    (!defined(__has_include) || __has_include(<quadmath.h>))
+#define MANDEL_HAVE_QUAD 1
+#else
+#define MANDEL_HAVE_QUAD 0
+#endif
+#endif
+
+#if MANDEL_HAVE_QUAD
 #include <quadmath.h>
 #endif
 
@@ -44,11 +53,9 @@
  * paths. Quad arithmetic needs no library. Only the formatting of a quad number
  * does.
  */
-#if defined(__SIZEOF_FLOAT128__) && __SIZEOF_FLOAT128__ == 16
-#define MANDEL_HAVE_QUAD 1
+#if MANDEL_HAVE_QUAD
 typedef __float128 mandel_real_t;
 #else
-#define MANDEL_HAVE_QUAD 0
 typedef double mandel_real_t;
 #endif
 

@@ -19,10 +19,10 @@ LIBCAT_VCPKG_ROOT = $(VCPKG_ROOT)
 VCPKG = $(LIBCAT_VCPKG_ROOT)\installed\x64-windows
 
 !IFNDEF LIBCAT
-!IF EXIST("$(BUILD)\Release\cat.lib")
-LIBCAT = $(BUILD)\Release\cat.lib
-!ELSE
+!IF EXIST("$(BUILD)\cat.lib")
 LIBCAT = $(BUILD)\cat.lib
+!ELSE
+LIBCAT = $(BUILD)\Release\cat.lib
 !ENDIF
 !ENDIF
 
@@ -44,7 +44,7 @@ redist:
     -copy /y "$(VCPKG)\bin\libcrypto-3-x64.dll" . >nul
 
 $(LIBCAT):
-    cmake -S ..\.. -B $(BUILD) -G "Visual Studio 17 2022" -A x64 -DCMAKE_BUILD_TYPE=Release \
+    cmake -S ..\.. -B $(BUILD) -A x64 -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE=$(LIBCAT_VCPKG_ROOT)\scripts\buildsystems\vcpkg.cmake \
         -DLIBCAT_USE_THREAD_KEY=1 -DLIBCAT_BUILD_TESTS=OFF
     cmake --build $(BUILD) --target cat --config Release
