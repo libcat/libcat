@@ -20,6 +20,7 @@
 
 /* cat_api.h does not aggregate the interrupt header yet */
 #include "cat_interrupt.h"
+#include "cat_poll.h"
 #ifdef CAT_THREAD_SAFE
 #include "cat_thread.h"
 #endif
@@ -191,6 +192,13 @@ TEST(cat_interrupt, a_descriptor_that_cannot_be_polled_is_refused)
     cat_file_t file = cat_fs_open(path.c_str(), CAT_FS_OPEN_FLAG_RDONLY);
     ASSERT_GE(file, 0);
     DEFER(cat_fs_close(file));
+
+    cat_pollfd_events_t revents = POLLNONE;
+    if (cat_poll_one((cat_os_socket_t) file, POLLIN, &revents, 0) == CAT_RET_OK) {
+        /* some platforms (event ports) report readiness for a regular file, so
+         * the descriptor is pollable and the refusal can not be tested */
+        GTEST_SKIP();
+    }
 
     /* A regular file has no readiness to poll, so the watcher cannot start */
     ASSERT_EQ(cat_interrupt_source_set((cat_os_socket_t) file), cat_false);

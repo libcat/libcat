@@ -604,8 +604,10 @@ TEST(cat_fs, mkdir_rmdir)
     ASSERT_EQ(cat_fs_mkdir(fn2, 0777), 0);
     errno = 0;
     ASSERT_LT(cat_fs_rmdir(fn), 0);
-    ASSERT_EQ(cat_get_last_error_code(), CAT_ENOTEMPTY);
-    ASSERT_EQ(errno, ENOTEMPTY);
+    /* POSIX allows ENOTEMPTY or EEXIST for a directory that is not empty */
+    cat_errno_t rmdir_code = cat_get_last_error_code();
+    ASSERT_TRUE(rmdir_code == CAT_ENOTEMPTY || rmdir_code == CAT_EEXIST) << rmdir_code;
+    ASSERT_TRUE(errno == ENOTEMPTY || errno == EEXIST) << errno;
     ASSERT_EQ(cat_fs_rmdir(fn2), 0);
     ASSERT_EQ(cat_fs_rmdir(fn), 0);
     errno = 0;
@@ -761,24 +763,24 @@ TEST(cat_fs, opendir_readdir_rewinddir_closedir)
             //printf("found %s\n", dirents[i]->name);
             std::string name = std::string(dirents[i]->name);
 #ifdef HAVE_DIRENT_TYPES
-            if(std::string(".") == name){
+            if (name == "." || name == ".." ||
+                name == "cat_tests_readdir_dir1" || name == "cat_tests_readdir_dir2") {
                 ASSERT_EQ(dirents[i]->type, CAT_DIRENT_TYPE_DIR);
-            }else if(std::string("..") == name){
-                ASSERT_EQ(dirents[i]->type, CAT_DIRENT_TYPE_DIR);
-            }else if(std::string("cat_tests_readdir_dir1") == name){
-                ASSERT_EQ(dirents[i]->type, CAT_DIRENT_TYPE_DIR);
-            }else if(std::string("cat_tests_readdir_dir2") == name){
-                ASSERT_EQ(dirents[i]->type, CAT_DIRENT_TYPE_DIR);
-            }else if(std::string("cat_tests_readdir_file3") == name){
+            } else if (name == "cat_tests_readdir_file3") {
                 ASSERT_EQ(dirents[i]->type, CAT_DIRENT_TYPE_FILE);
-            }else
-#else
-            ASSERT_EQ(dirents[i]->type, CAT_DIRENT_TYPE_UNKNOWN);
-#endif
-            {
+            } else {
                 printf("Bad result: %s at repeat %d, index %d", dirents[i]->name, repeat, i);
                 GTEST_FATAL_FAILURE_("failed test");
             }
+#else
+            ASSERT_EQ(dirents[i]->type, CAT_DIRENT_TYPE_UNKNOWN);
+            if (name != "." && name != ".." &&
+                name != "cat_tests_readdir_dir1" && name != "cat_tests_readdir_dir2" &&
+                name != "cat_tests_readdir_file3") {
+                printf("Bad result: %s at repeat %d, index %d", dirents[i]->name, repeat, i);
+                GTEST_FATAL_FAILURE_("failed test");
+            }
+#endif
         }
         for (int i = 0; i < 5; i++) {
             for (int j = 4; j > i; j--) {
@@ -857,6 +859,11 @@ TEST(cat_fs, scandir)
     ASSERT_EQ(cat_fs_mkdir(fnd, 0777), 0);
     ASSERT_EQ(cat_fs_mkdir(fnd2, 0777), 0);
     ASSERT_EQ(cat_fs_close(cat_fs_open(fnf3, CAT_FS_OPEN_FLAG_RDONLY | CAT_FS_OPEN_FLAG_CREAT | CAT_FS_OPEN_FLAG_TRUNC, 0400)), 0);
+#ifndef HAVE_DIRENT_TYPES
+    /* without d_type the type filter below can not tell a directory from a
+     * file, and the expected order depends on it */
+    GTEST_SKIP();
+#endif
 #ifdef HAVE_DIRENT_TYPES
     ASSERT_EQ(ret = cat_fs_scandir(fn, &namelist, cat_test_nofile_filter, cat_test_reverse_compare), 2);
 #endif
