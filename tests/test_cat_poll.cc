@@ -1218,6 +1218,12 @@ TEST(cat_poll, retry_on_interrupt_reports_same_round_pollerr)
     ASSERT_TRUE(signal.open());
     ASSERT_TRUE(cat_interrupt_source_set(signal.fds[0]));
     DEFER(cat_interrupt_source_clear());
+#ifdef CAT_OS_LINUX
+    const cat_pollfd_events_t expected_closed_peer_event = POLLERR;
+#else
+    /* kqueue and event ports report POLLHUP when the pipe reader closes */
+    const cat_pollfd_events_t expected_closed_peer_event = POLLHUP;
+#endif
 
     {
         int p[2] = {-1, -1};
@@ -1242,7 +1248,7 @@ TEST(cat_poll, retry_on_interrupt_reports_same_round_pollerr)
         cat_msec_t elapsed = cat_time_msec2() - start;
 
         EXPECT_EQ(ret, CAT_RET_OK);
-        EXPECT_NE(revents & POLLERR, 0);
+        EXPECT_NE(revents & expected_closed_peer_event, 0);
         EXPECT_LT(elapsed, 250);
     }
 
@@ -1268,7 +1274,7 @@ TEST(cat_poll, retry_on_interrupt_reports_same_round_pollerr)
         cat_msec_t elapsed = cat_time_msec2() - start;
 
         EXPECT_EQ(ret, 1);
-        EXPECT_NE(descriptor.revents & POLLERR, 0);
+        EXPECT_NE(descriptor.revents & expected_closed_peer_event, 0);
         EXPECT_LT(elapsed, 250);
     }
 }
