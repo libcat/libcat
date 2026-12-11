@@ -1929,4 +1929,46 @@ TEST(cat_event, fork_delivers_cross_thread_wake_queued_before_fork)
     cat_thread_wait_destroy(&wait);
 }
 #endif
+
+TEST(cat_event, runtime_shutdown_after_async_wakeup_keeps_async_watcher_armed)
+{
+#ifdef CAT_COROUTINE_USE_THREAD_CONTEXT
+    SKIP_IF_(1, "Unable to test fork with thread-context");
+#endif
+    SKIP_IF_TSAN("ThreadSanitizer does not support fork with threads");
+
+    ASSERT_TRUE(cat_coroutine_wait_all());
+    cat_pid_t pid = fork();
+    SKIP_IF_(pid < 0, "Fork failed");
+
+    if (pid == 0) {
+        alarm(2);
+        cat_event_fork();
+
+        /* Wake this coroutine from uv__async_io so the scheduler coroutine
+         * suspends inside the backend I/O callback before post-callback rearm */
+        if (!work(CAT_WORK_KIND_FAST_IO, [] {}, TEST_IO_TIMEOUT)) {
+            _exit(2);
+        }
+
+        uv_work_t delayed = {};
+        if (uv_queue_work(&CAT_EVENT_G(loop), &delayed,
+            [](uv_work_t *) { cat_sys_usleep(10 * 1000); },
+            [](uv_work_t *, int) {}) != 0) {
+            _exit(3);
+        }
+
+        /* Shutdown polls the loop directly without returning to the suspended
+         * scheduler frame first, so async_io_watcher must already be re-queued */
+        if (!cat_event_runtime_shutdown()) {
+            _exit(4);
+        }
+        _exit(0);
+    }
+
+    int wstatus = 0;
+    ASSERT_EQ(waitpid(pid, &wstatus, 0), pid);
+    ASSERT_TRUE(WIFEXITED(wstatus));
+    ASSERT_EQ(WEXITSTATUS(wstatus), 0);
+}
 #endif
