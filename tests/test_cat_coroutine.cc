@@ -894,3 +894,105 @@ TEST(cat_coroutine, wait_all_with_a_zero_timeout_reports_the_state)
     ASSERT_TRUE(finished);
     ASSERT_TRUE(cat_coroutine_wait_all_ex(0));
 }
+
+/* A wake resumes the waiter, but it does not mean the work is done. */
+TEST(cat_coroutine, wait_all_is_not_satisfied_by_a_wake)
+{
+    cat_bool_t result = cat_true;
+    cat_bool_t finished = cat_false;
+
+    cat_coroutine_t *waiter = co([&] {
+        result = cat_coroutine_wait_all();
+        finished = cat_true;
+    });
+    ASSERT_NE(waiter, nullptr);
+
+    cat_coroutine_wake(waiter);
+    ASSERT_TRUE(finished);
+    ASSERT_FALSE(result);
+}
+
+#if GTEST_HAS_DEATH_TEST
+namespace {
+void start_coroutine_death_watchdog(unsigned int seconds = 10)
+{
+#ifdef CAT_OS_WIN
+    uv_thread_t watchdog;
+    if (uv_thread_create(&watchdog, [](void *arg) {
+        cat_sys_sleep(static_cast<unsigned int>(reinterpret_cast<uintptr_t>(arg)));
+        std::_Exit(99);
+    }, reinterpret_cast<void *>(static_cast<uintptr_t>(seconds))) == 0) {
+        CloseHandle(watchdog);
+    }
+#else
+    alarm(seconds);
+#endif
+}
+} // namespace
+
+/* A child that waits for all while the main coroutine stops the runtime must
+ * not deadlock the scheduler. */
+TEST(cat_coroutine, stopping_with_a_child_that_waits_all)
+{
+    ASSERT_EXIT({
+        start_coroutine_death_watchdog();
+        cat_coroutine_run(nullptr, [](cat_data_t *) -> cat_data_t * {
+            cat_time_msleep(10);
+            (void) cat_coroutine_wait_all();
+            return nullptr;
+        }, nullptr);
+        if (!cat_stop()) {
+            std::exit(2);
+        }
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+
+/* Stopping the scheduler and shutting down the runtime must drain every child
+ * that also called wait_all. */
+TEST(cat_coroutine, stop_then_shutdown_with_a_child_that_waits_all)
+{
+    ASSERT_EXIT({
+        start_coroutine_death_watchdog();
+        cat_coroutine_run(nullptr, [](cat_data_t *) -> cat_data_t * {
+            cat_time_msleep(10);
+            (void) cat_coroutine_wait_all();
+            return nullptr;
+        }, nullptr);
+        if (!cat_stop()) {
+            std::exit(2);
+        }
+        if (!cat_runtime_shutdown_all()) {
+            std::exit(3);
+        }
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+
+/* A timed wait_all must report CAT_ETIMEDOUT instead of deadlocking when a
+ * child blocks without an active event loop handle. */
+TEST(cat_coroutine, timed_wait_all_still_times_out_when_a_child_is_blocked)
+{
+    ASSERT_EXIT({
+        start_coroutine_death_watchdog();
+        cat_coroutine_t *child = cat_coroutine_run(nullptr, [](cat_data_t *) -> cat_data_t * {
+            (void) cat_coroutine_yield(nullptr, nullptr);
+            return nullptr;
+        }, nullptr);
+        if (child == nullptr) {
+            std::exit(3);
+        }
+        cat_bool_t ret = cat_coroutine_wait_all_ex(100);
+        if (ret) {
+            std::exit(4);
+        }
+        if (cat_get_last_error_code() != CAT_ETIMEDOUT) {
+            std::exit(5);
+        }
+        if (!cat_coroutine_resume(child, nullptr, nullptr) || !cat_coroutine_wait_all()) {
+            std::exit(6);
+        }
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+#endif

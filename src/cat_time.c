@@ -585,3 +585,16 @@ CAT_API void cat_time_timeout_close(cat_time_timeout_t *timer)
     }
     uv_close((uv_handle_t *) &timer->handle, cat_time_timeout_free);
 }
+
+CAT_API void cat_time_timeout_set_ref(cat_time_timeout_t *timer, cat_bool_t refed)
+{
+    if (timer == NULL || uv_is_closing((uv_handle_t *) &timer->handle)) {
+        return;
+    }
+
+    if (refed) {
+        uv_ref((uv_handle_t *) &timer->handle);
+    } else {
+        uv_unref((uv_handle_t *) &timer->handle);
+    }
+}

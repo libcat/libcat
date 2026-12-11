@@ -548,6 +548,8 @@ CAT_API cat_coroutine_switches_t cat_coroutine_get_global_switches(void)
     return CAT_COROUTINE_G(switches);
 }
 
+static void cat_coroutine_sync_wait_all_timers(void);
+
 static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
 {
     cat_coroutine_t *coroutine;
@@ -573,6 +575,7 @@ static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
     if (unlikely(++CAT_COROUTINE_G(count) > CAT_COROUTINE_G(peak_count))) {
         CAT_COROUTINE_G(peak_count) = CAT_COROUTINE_G(count);
     }
+    cat_coroutine_sync_wait_all_timers();
     CAT_LOG_DEBUG(COROUTINE, "coroutine_start(" CAT_COROUTINE_ID_FMT ") (count: " CAT_COROUTINE_COUNT_FMT ")",
        coroutine->id, CAT_COROUTINE_G(count));
 #if defined(CAT_COROUTINE_USE_BOOST_CONTEXT)
@@ -590,6 +593,7 @@ static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
     coroutine->end_time = cat_coroutine_msec_time();
     /* finished */
     CAT_COROUTINE_G(count)--;
+    cat_coroutine_sync_wait_all_timers();
     CAT_LOG_DEBUG(COROUTINE, "coroutine_finish(" CAT_COROUTINE_ID_FMT ") (count: " CAT_COROUTINE_COUNT_FMT ")",
         coroutine->id, CAT_COROUTINE_G(count));
     /* mark as dead */
@@ -1218,9 +1222,31 @@ static void cat_coroutine_deadlock(cat_coroutine_deadlock_function_t deadlock)
     CAT_COROUTINE_G(deadlocked) = cat_false;
 }
 
+typedef struct cat_coroutine_wait_all_waiter_s {
+    cat_queue_node_t node;
+    cat_coroutine_t *coroutine;
+    cat_time_timeout_t *timer;
+    cat_bool_t timed_out;
+    cat_bool_t done;
+} cat_coroutine_wait_all_waiter_t;
+
 static cat_always_inline cat_bool_t cat_coroutine_is_unfinished(void)
 {
     return CAT_COROUTINE_G(count) > CAT_COROUTINE_G(waiter_count);
+}
+
+static void cat_coroutine_sync_wait_all_timers(void)
+{
+    cat_queue_t *waiters = &CAT_COROUTINE_G(waiters);
+    cat_queue_node_t *node = cat_queue_next(waiters);
+    cat_bool_t refed = cat_coroutine_is_unfinished();
+
+    while (node != waiters) {
+        cat_coroutine_wait_all_waiter_t *waiter =
+            cat_queue_data(node, cat_coroutine_wait_all_waiter_t, node);
+        cat_time_timeout_set_ref(waiter->timer, refed);
+        node = cat_queue_next(node);
+    }
 }
 
 static cat_data_t *cat_coroutine_scheduler_function(cat_data_t *data)
@@ -1230,12 +1256,13 @@ static cat_data_t *cat_coroutine_scheduler_function(cat_data_t *data)
 
     CAT_COROUTINE_G(scheduler) = coroutine;
     CAT_COROUTINE_G(count)--;
+    cat_coroutine_sync_wait_all_timers();
 
     cat_coroutine_yield(NULL, NULL);
 
-    /* a finished resumer is cleared, and it can not have been scheduling */
-    while (coroutine->from == NULL ||
-           !(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING)) {
+    /* the close request lives on the scheduler itself, because the coroutine
+     * that made it can finish and be released before the scheduler reads it */
+    while (!(coroutine->flags & CAT_COROUTINE_FLAG_SCHEDULER_CLOSING)) {
 
         scheduler.schedule();
 
@@ -1257,7 +1284,9 @@ static cat_data_t *cat_coroutine_scheduler_function(cat_data_t *data)
         cat_coroutine_notify_all();
     }
 
+    coroutine->flags &= ~CAT_COROUTINE_FLAG_SCHEDULER_CLOSING;
     CAT_COROUTINE_G(count)++;
+    cat_coroutine_sync_wait_all_timers();
     CAT_COROUTINE_G(scheduler) = NULL;
 
     return NULL;
@@ -1302,11 +1331,12 @@ CAT_API cat_coroutine_t *cat_coroutine_scheduler_close(void)
 
     /* wait all coroutines done before we close scheduler */
     while (1) {
-        if (cat_coroutine_wait_all()) {
+        if (cat_coroutine_wait_all() && cat_queue_empty(&CAT_COROUTINE_G(waiters))) {
             break;
         }
     }
 
+    coroutine->flags |= CAT_COROUTINE_FLAG_SCHEDULER_CLOSING;
     cat_coroutine_schedule(coroutine, COROUTINE, "Close scheduler");
 
     CAT_ASSERT(CAT_COROUTINE_G(scheduler) == NULL);
@@ -1319,19 +1349,37 @@ CAT_API cat_bool_t cat_coroutine_wait_all(void)
     return cat_coroutine_wait_all_ex(CAT_TIMEOUT_FOREVER);
 }
 
+static void cat_coroutine_wait_all_timeout_callback(cat_time_timeout_t *timer, cat_data_t *data)
+{
+    cat_coroutine_wait_all_waiter_t *waiter = (cat_coroutine_wait_all_waiter_t *) data;
+    cat_coroutine_t *coroutine = waiter->coroutine;
+
+    (void) timer;
+    if (coroutine == NULL) {
+        return;
+    }
+    waiter->coroutine = NULL;
+    waiter->timed_out = cat_true;
+    cat_coroutine_schedule(coroutine, TIME, "Wait all timeout");
+}
+
 CAT_API cat_bool_t cat_coroutine_wait_all_ex(cat_timeout_t timeout)
 {
     cat_coroutine_t *coroutine = CAT_COROUTINE_G(current);
-    cat_bool_t done, ret;
-
-    cat_queue_push_back(&CAT_COROUTINE_G(waiters), &coroutine->waiter.node);
-    CAT_COROUTINE_G(waiter_count)++;
+    cat_coroutine_wait_all_waiter_t waiter = {
+        .coroutine = coroutine,
+        .timer = NULL,
+        .timed_out = cat_false,
+        .done = cat_false,
+    };
+    cat_bool_t ret;
 
     if (timeout == 0) {
+        cat_bool_t done;
         /* a zero timeout asks for the state now, and the counter holds it */
+        CAT_COROUTINE_G(waiter_count)++;
         done = !cat_coroutine_is_unfinished();
         CAT_COROUTINE_G(waiter_count)--;
-        cat_queue_remove(&coroutine->waiter.node);
         if (!done) {
             cat_update_last_error(CAT_ETIMEDOUT, "Wait all timed out");
             return cat_false;
@@ -1339,41 +1387,71 @@ CAT_API cat_bool_t cat_coroutine_wait_all_ex(cat_timeout_t timeout)
         return cat_true;
     }
 
-    /* usually, it will be unlocked by event scheduler. The timer must not keep
-     * the loop alive, or the scheduler never reaches the point that unlocks it */
-    ret = cat_time_wait_ex(timeout, CAT_TIME_FLAG_UNREFED);
-    /* a finished resumer is cleared, and it can not have been scheduling */
-    done = coroutine->from != NULL &&
-        !!(coroutine->from->flags & CAT_COROUTINE_FLAG_SCHEDULING);
+    if (timeout > 0) {
+        waiter.timer = cat_time_timeout_init(cat_coroutine_wait_all_timeout_callback, &waiter, timeout);
+        if (unlikely(waiter.timer == NULL)) {
+            cat_update_last_error_with_previous("Wait all failed");
+            return cat_false;
+        }
+    }
 
+    cat_queue_push_back(&CAT_COROUTINE_G(waiters), &waiter.node);
+    CAT_COROUTINE_G(waiter_count)++;
+    /* Hold the loop open only while unfinished coroutines remain, so the
+     * scheduler wakes the waiter immediately once they finish. */
+    cat_coroutine_sync_wait_all_timers();
+
+    ret = cat_coroutine_yield(NULL, NULL);
+
+    waiter.coroutine = NULL;
     CAT_COROUTINE_G(waiter_count)--;
-    cat_queue_remove(&coroutine->waiter.node);
+    cat_queue_remove(&waiter.node);
+    cat_coroutine_sync_wait_all_timers();
+    cat_time_timeout_close(waiter.timer);
 
-    if (!ret) {
+    if (unlikely(!ret)) {
         cat_update_last_error_with_previous("Wait all failed");
         return cat_false;
     }
-    if (!done) {
-        cat_update_last_error(CAT_ECANCELED, "Wait all has been canceled");
+    if (waiter.done) {
+        return cat_true;
+    }
+    if (waiter.timed_out) {
+        cat_update_last_error(CAT_ETIMEDOUT, "Wait all timed out");
         return cat_false;
     }
 
-    return cat_true;
+    cat_update_last_error(CAT_ECANCELED, "Wait all has been canceled");
+    return cat_false;
 }
 
 CAT_API void cat_coroutine_notify_all(void)
 {
     cat_queue_t *waiters = &CAT_COROUTINE_G(waiters);
     cat_coroutine_count_t count = CAT_COROUTINE_G(waiter_count);
+    cat_coroutine_count_t active_caller =
+        (CAT_COROUTINE_G(current) != CAT_COROUTINE_G(scheduler)) ? 1 : 0;
     /* Notice: coroutine may re-wait after resume immediately, so we must record count here,
      * otherwise it will always be resumed */
     while (count--) {
-        cat_coroutine_t *coroutine = cat_queue_front_data(waiters, cat_coroutine_t, waiter.node);
+        cat_coroutine_wait_all_waiter_t *waiter =
+            cat_queue_front_data(waiters, cat_coroutine_wait_all_waiter_t, node);
+        cat_coroutine_t *coroutine;
         /* a resumed waiter can take another waiter with it, so the recorded count
          * can outlast the queue */
+        if (unlikely(waiter == NULL)) {
+            break;
+        }
+        if (CAT_COROUTINE_G(count) > CAT_COROUTINE_G(waiter_count) + active_caller) {
+            /* a woken waiter started new work, so the rest wait for the next round */
+            break;
+        }
+        coroutine = waiter->coroutine;
         if (unlikely(coroutine == NULL)) {
             break;
         }
+        waiter->coroutine = NULL;
+        waiter->done = cat_true;
         cat_coroutine_schedule(coroutine, COROUTINE, "Notify all");
     }
 }
