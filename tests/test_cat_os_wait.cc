@@ -20,6 +20,7 @@
 #include <algorithm>
 
 #ifdef CAT_OS_UNIX_LIKE
+#include <sys/times.h>
 
 TEST(cat_os_wait, fork_restores_child_event_loop)
 {
@@ -95,7 +96,19 @@ static pid_t new_child_process(int exit_status = 0)
 {
     pid_t pid = fork();
     if (pid == 0) {
-        usleep(1000);
+        /* Burn at least one clock_t tick so tick-granularity wait4() backends
+         * such as Oracle Solaris report non-zero rusage */
+        struct tms t = {};
+        volatile int sink = 0;
+        for (int round = 0; round < 20000; round++) {
+            if (times(&t) != (clock_t) -1 && (t.tms_utime + t.tms_stime) > 0) {
+                break;
+            }
+            for (int i = 0; i < 10000; i++) {
+                sink = i;
+            }
+        }
+        (void) sink;
         _exit(exit_status);
     } else if (pid < 0) {
         CAT_NEVER_HERE("Should never happend");
@@ -748,6 +761,140 @@ TEST(cat_os_wait, a_negative_pid_waits_for_a_process_group)
     ASSERT_TRUE(WIFEXITED(status));
     ASSERT_EQ(WEXITSTATUS(status), 4);
 }
+
+#ifdef CAT_OS_WAIT_HAVE_RUSAGE
+/* wait4 with a negative pid below -1 waits only for that process group, even
+ * when an exited child in another process group is already waitable. */
+TEST(cat_os_wait, wait4_with_a_negative_pid_waits_for_that_process_group)
+{
+    pid_t other = fork();
+    ASSERT_GE(other, 0);
+    if (other == 0) {
+        _exit(9);
+    }
+    bool other_reaped = false;
+    DEFER(if (!other_reaped) { kill(other, SIGKILL); waitpid(other, nullptr, 0); });
+
+    for (cat_msec_t start = cat_time_msec(); !child_has_exited(other);) {
+        ASSERT_LT(cat_time_msec() - start, TEST_IO_TIMEOUT);
+        ASSERT_EQ(cat_time_msleep(1), 0);
+    }
+
+    pid_t grouped = fork();
+    ASSERT_GE(grouped, 0);
+    if (grouped == 0) {
+        (void) setpgid(0, 0);
+        usleep(30 * 1000);
+        _exit(4);
+    }
+    bool grouped_reaped = false;
+    DEFER(if (!grouped_reaped) { kill(grouped, SIGKILL); waitpid(grouped, nullptr, 0); });
+    (void) setpgid(grouped, grouped);
+
+    int status = 0;
+    struct rusage rusage;
+    memset(&rusage, 0xA5, sizeof(rusage));
+    cat_pid_t ret = cat_os_wait4_ex(-grouped, &status, 0, &rusage, TEST_IO_TIMEOUT);
+    if (ret == grouped) {
+        grouped_reaped = true;
+    } else if (ret == other) {
+        other_reaped = true;
+    }
+    ASSERT_EQ(ret, grouped);
+    ASSERT_TRUE(WIFEXITED(status));
+    ASSERT_EQ(WEXITSTATUS(status), 4);
+    ASSERT_GE(rusage.ru_utime.tv_sec, 0);
+    ASSERT_GE(rusage.ru_utime.tv_usec, 0);
+    ASSERT_LT(rusage.ru_utime.tv_usec, 1000000);
+    ASSERT_GE(rusage.ru_stime.tv_sec, 0);
+    ASSERT_GE(rusage.ru_stime.tv_usec, 0);
+    ASSERT_LT(rusage.ru_stime.tv_usec, 1000000);
+
+    int other_status = 0;
+    ASSERT_EQ(cat_os_waitpid_ex(other, &other_status, 0, TEST_IO_TIMEOUT), other);
+    other_reaped = true;
+    ASSERT_TRUE(WIFEXITED(other_status));
+    ASSERT_EQ(WEXITSTATUS(other_status), 9);
+}
+
+/* wait4 with pid 0 waits for a child in the caller process group and writes
+ * the resource usage of that child on both immediate and parked waits. */
+TEST(cat_os_wait, wait4_with_zero_pid_waits_for_caller_group_and_fills_rusage)
+{
+    SKIP_IF_(getpgrp() <= 0, "Caller has no positive process group id");
+
+    for (bool already_exited : { true, false }) {
+        SCOPED_TRACE(already_exited);
+        pid_t other_group = fork();
+        ASSERT_GE(other_group, 0);
+        if (other_group == 0) {
+            (void) setpgid(0, 0);
+            _exit(8);
+        }
+        bool other_reaped = false;
+        DEFER(if (!other_reaped) { kill(other_group, SIGKILL); waitpid(other_group, nullptr, 0); });
+        (void) setpgid(other_group, other_group);
+
+        for (cat_msec_t start = cat_time_msec(); !child_has_exited(other_group);) {
+            ASSERT_LT(cat_time_msec() - start, TEST_IO_TIMEOUT);
+            ASSERT_EQ(cat_time_msleep(1), 0);
+        }
+
+        pid_t same_group = fork();
+        ASSERT_GE(same_group, 0);
+        if (same_group == 0) {
+            if (!already_exited) {
+                usleep(15 * 1000);
+            }
+            struct tms self_ticks = {};
+            struct rusage self_usage = {};
+            while ((times(&self_ticks) != static_cast<clock_t>(-1) &&
+                self_ticks.tms_utime == 0 && self_ticks.tms_stime == 0) ||
+                (getrusage(RUSAGE_SELF, &self_usage) == 0 &&
+                self_usage.ru_utime.tv_sec == 0 && self_usage.ru_utime.tv_usec == 0 &&
+                self_usage.ru_stime.tv_sec == 0 && self_usage.ru_stime.tv_usec == 0)) {
+            }
+            _exit(5);
+        }
+        bool same_reaped = false;
+        DEFER(if (!same_reaped) { kill(same_group, SIGKILL); waitpid(same_group, nullptr, 0); });
+
+        if (already_exited) {
+            for (cat_msec_t start = cat_time_msec(); !child_has_exited(same_group);) {
+                ASSERT_LT(cat_time_msec() - start, TEST_IO_TIMEOUT);
+                ASSERT_EQ(cat_time_msleep(1), 0);
+            }
+        }
+
+        int status = 0;
+        struct rusage rusage;
+        memset(&rusage, 0xA5, sizeof(rusage));
+        cat_pid_t ret = cat_os_wait4_ex(0, &status, 0, &rusage, TEST_IO_TIMEOUT);
+        if (ret == same_group) {
+            same_reaped = true;
+        } else if (ret == other_group) {
+            other_reaped = true;
+        }
+        ASSERT_EQ(ret, same_group);
+        ASSERT_TRUE(WIFEXITED(status));
+        ASSERT_EQ(WEXITSTATUS(status), 5);
+        ASSERT_GE(rusage.ru_utime.tv_sec, 0);
+        ASSERT_GE(rusage.ru_utime.tv_usec, 0);
+        ASSERT_LT(rusage.ru_utime.tv_usec, 1000000);
+        ASSERT_GE(rusage.ru_stime.tv_sec, 0);
+        ASSERT_GE(rusage.ru_stime.tv_usec, 0);
+        ASSERT_LT(rusage.ru_stime.tv_usec, 1000000);
+        ASSERT_GT(rusage.ru_utime.tv_sec + rusage.ru_utime.tv_usec +
+            rusage.ru_stime.tv_sec + rusage.ru_stime.tv_usec, 0);
+
+        int other_status = 0;
+        ASSERT_EQ(cat_os_waitpid_ex(other_group, &other_status, 0, TEST_IO_TIMEOUT), other_group);
+        other_reaped = true;
+        ASSERT_TRUE(WIFEXITED(other_status));
+        ASSERT_EQ(WEXITSTATUS(other_status), 8);
+    }
+}
+#endif
 
 /* Two coroutines that wait for the same child both get its status. */
 TEST(cat_os_wait, waiters_of_the_same_child_share_its_status)

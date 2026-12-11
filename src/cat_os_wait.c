@@ -82,7 +82,25 @@ static cat_pid_t cat_os_wait_syscall(cat_pid_t pid, int *status, int options, vo
 #endif
     do {
 #ifdef CAT_OS_WAIT_HAVE_RUSAGE
+# if defined(CAT_OS_SOLARIS)
+        /* Solaris and illumos wait4 maps pid 0 to any child and every negative
+         * pid to process group -pid */
+        if (rusage == NULL) {
+            ret = waitpid(pid, status, options | WNOHANG);
+        } else if (pid == 0) {
+            cat_pid_t pgid = getpgrp();
+            if (likely(pgid > 0)) {
+                ret = wait4(-pgid, status, options | WNOHANG, (struct rusage *) rusage);
+            } else {
+                memset(rusage, 0, sizeof(struct rusage));
+                ret = waitpid(0, status, options | WNOHANG);
+            }
+        } else {
+            ret = wait4(pid == -1 ? 0 : pid, status, options | WNOHANG, (struct rusage *) rusage);
+        }
+# else
         ret = wait4(pid, status, options | WNOHANG, (struct rusage *) rusage);
+# endif // CAT_OS_SOLARIS
 #else
         ret = waitpid(pid, status, options | WNOHANG);
 #endif
