@@ -2734,8 +2734,10 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     );
     return;
 
-#elif defined(LOCK_EX) && defined(LOCK_SH) && defined(LOCK_UN)
-    // Linux / BSDs / macOS implement with flock(2)
+#elif defined(LOCK_EX) && defined(LOCK_SH) && defined(LOCK_UN) && \
+    (!defined(CAT_OS_SOLARIS) || defined(__illumos__))
+    // Linux / BSDs / macOS and illumos implement with flock(2). Oracle Solaris
+    // defines the LOCK_* constants but has no flock(), so it falls to fcntl
     int operation = 0;
 # ifdef LOCK_NB
 #  define FLOCK_HAVE_NB
@@ -2744,6 +2746,13 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
 # else
     operation = op & (CAT_FS_FLOCK_FLAG_SHARED | CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_UNLOCK);
 # endif // LOCK_NB
+# if defined(__illumos__) && defined(LOCK_NB)
+    /* illumos refuses LOCK_NB together with LOCK_UN, and an unlock never
+     * blocks */
+    if ((operation & (LOCK_UN | LOCK_NB)) == (LOCK_UN | LOCK_NB)) {
+        operation &= ~LOCK_NB;
+    }
+# endif
 # ifdef FLOCK_HAVE_NB
     if (!cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_NON_BLOCKING)) {
         /* a blocking flock can not be interrupted, so wait in a poll loop that
@@ -2823,7 +2832,7 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     data->ret.ret.num = fcntl(fd, F_SETLK, &lbuf);
     if (data->ret.ret.num == -1) {
         data->ret.error.type = CAT_FS_ERROR_ERRNO;
-        data->ret.error.val.error = errno;
+        data->ret.error.val.error = errno == EACCES ? EAGAIN : errno;
     } else {
         data->ret.error.type = CAT_FS_ERROR_NONE;
     }

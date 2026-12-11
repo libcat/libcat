@@ -1727,6 +1727,147 @@ TEST(cat_fs, canceled_pwrite_keeps_the_submitted_snapshot)
     ASSERT_EQ(changed, 0) << "the worker kept reading the reused caller buffer";
 }
 
+namespace {
+
+/* Hold a competing exclusive lock on fn. Oracle Solaris implements cat_fs_flock
+ * with fcntl(F_SETLK), whose locks are per-process, so hold the lock from a
+ * child process there */
+struct competing_flock_holder_s {
+#if defined(CAT_OS_SOLARIS) && !defined(__illumos__)
+    pid_t pid = -1;
+    int cmd_fd = -1;
+    int ack_fd = -1;
+
+    bool lock(const char *fn)
+    {
+        int ready_pipe[2] = {-1, -1};
+        int cmd_pipe[2] = {-1, -1};
+        if (pipe(ready_pipe) != 0) {
+            return false;
+        }
+        if (pipe(cmd_pipe) != 0) {
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            return false;
+        }
+        pid = fork();
+        if (pid < 0) {
+            close(ready_pipe[0]);
+            close(ready_pipe[1]);
+            close(cmd_pipe[0]);
+            close(cmd_pipe[1]);
+            return false;
+        }
+        if (pid == 0) {
+            close(ready_pipe[0]);
+            close(cmd_pipe[1]);
+            int fd = open(fn, O_RDWR | O_CREAT, 0666);
+            struct flock lbuf = {};
+            lbuf.l_type = F_WRLCK;
+            lbuf.l_whence = SEEK_SET;
+            char ok = (fd >= 0 && fcntl(fd, F_SETLK, &lbuf) != -1) ? '1' : '0';
+            (void) write(ready_pipe[1], &ok, 1);
+            if (ok == '1') {
+                char cmd = 0;
+                if (read(cmd_pipe[0], &cmd, 1) == 1) {
+                    lbuf.l_type = F_UNLCK;
+                    ok = fcntl(fd, F_SETLK, &lbuf) != -1 ? '1' : '0';
+                    (void) write(ready_pipe[1], &ok, 1);
+                }
+            }
+            if (fd >= 0) {
+                close(fd);
+            }
+            close(cmd_pipe[0]);
+            close(ready_pipe[1]);
+            _exit(0);
+        }
+        close(ready_pipe[1]);
+        close(cmd_pipe[0]);
+        cmd_fd = cmd_pipe[1];
+        ack_fd = ready_pipe[0];
+        char ok = '0';
+        if (read(ack_fd, &ok, 1) != 1 || ok != '1') {
+            cleanup();
+            return false;
+        }
+        return true;
+    }
+
+    bool unlock()
+    {
+        if (cmd_fd < 0 || ack_fd < 0) {
+            return false;
+        }
+        char cmd = 'u';
+        char ok = '0';
+        bool ret = write(cmd_fd, &cmd, 1) == 1 && read(ack_fd, &ok, 1) == 1 && ok == '1';
+        cleanup();
+        return ret;
+    }
+
+    void cleanup()
+    {
+        if (cmd_fd >= 0) {
+            close(cmd_fd);
+            cmd_fd = -1;
+        }
+        if (ack_fd >= 0) {
+            close(ack_fd);
+            ack_fd = -1;
+        }
+        if (pid > 0) {
+            (void) waitpid(pid, nullptr, 0);
+            pid = -1;
+        }
+    }
+
+    ~competing_flock_holder_s()
+    {
+        cleanup();
+    }
+#else
+    int holder = -1;
+    bool locked = false;
+
+    bool lock(const char *fn)
+    {
+        holder = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR | CAT_FS_OPEN_FLAG_CREAT, 0666);
+        if (holder < 0) {
+            return false;
+        }
+        if (cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_EXCLUSIVE) != 0) {
+            cat_fs_close(holder);
+            holder = -1;
+            return false;
+        }
+        locked = true;
+        return true;
+    }
+
+    bool unlock()
+    {
+        if (!locked) {
+            return false;
+        }
+        locked = false;
+        return cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_UNLOCK) == 0;
+    }
+
+    ~competing_flock_holder_s()
+    {
+        if (locked) {
+            (void) cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_UNLOCK);
+        }
+        if (holder >= 0) {
+            (void) cat_fs_close(holder);
+        }
+    }
+#endif
+};
+
+} // namespace
+
 /* A competing lock makes the non blocking call fail. The Windows path used to
  * notify an async that the non blocking call never creates. */
 TEST(cat_fs, a_failed_nonblocking_flock_reports_again)
@@ -1738,20 +1879,17 @@ TEST(cat_fs, a_failed_nonblocking_flock_reports_again)
     DEFER(cat_fs_unlink(fn));
     cat_fs_unlink(fn);
 
-    int holder = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR | CAT_FS_OPEN_FLAG_CREAT, 0666);
-    ASSERT_GE(holder, 0);
-    DEFER(cat_fs_close(holder));
+    competing_flock_holder_s holder;
+    ASSERT_TRUE(holder.lock(fn));
+
     int waiter = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR, 0666);
     ASSERT_GE(waiter, 0);
     DEFER(cat_fs_close(waiter));
-
-    ASSERT_EQ(cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_EXCLUSIVE), 0);
-    DEFER(cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_UNLOCK));
 
     ASSERT_EQ(cat_fs_flock(waiter, CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), -1);
     ASSERT_EQ(cat_get_last_error_code(), CAT_EAGAIN);
 
     /* the lock is still free to take once the holder releases it */
-    ASSERT_EQ(cat_fs_flock(holder, CAT_FS_FLOCK_FLAG_UNLOCK), 0);
+    ASSERT_TRUE(holder.unlock());
     ASSERT_EQ(cat_fs_flock(waiter, CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), 0);
 }

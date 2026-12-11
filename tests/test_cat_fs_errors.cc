@@ -590,6 +590,9 @@ TEST(cat_fs, flock_invalid_operation)
 
 TEST(cat_fs, flock_competing_handles)
 {
+#if defined(CAT_OS_SOLARIS) && !defined(__illumos__)
+    SKIP_IF_(1, "fcntl file locks are per-process rather than per-open-file-description");
+#endif
     std::string path = get_random_path();
     cat_file_t first = cat_fs_open(path.c_str(), CAT_FS_OPEN_FLAG_CREAT | CAT_FS_OPEN_FLAG_RDWR, 0600);
     ASSERT_NE(first, CAT_OS_INVALID_FD);
