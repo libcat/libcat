@@ -453,6 +453,7 @@ TEST(cat_thread, an_external_thread_can_be_joined)
  * word, so exactly one of them may win. */
 TEST(cat_thread, a_detach_and_a_join_claim_the_thread_once)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     struct work_s {
         cat_futex_t go;
     };
@@ -967,6 +968,7 @@ TEST(cat_thread, joining_twice_is_refused)
  */
 TEST(cat_thread, two_waiters_on_one_join_share_the_exit)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     struct join_s {
         cat_thread_t thread;
         cat_futex_t go;
@@ -1351,6 +1353,7 @@ TEST(cat_thread, a_manual_runtime_worker_tears_down_before_the_runtime)
  * returns, so a detached thread may release its own object. */
 TEST(cat_thread, a_detached_manual_runtime_worker_releases_its_object)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     struct work_s {
         cat_thread_t thread;
         cat_sem_t *done;

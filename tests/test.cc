@@ -84,6 +84,16 @@ namespace testing
         return nullptr;
     }
 
+    bool futex_available(void)
+    {
+        cat_futex_t word;
+        cat_atomic_int32_init(&word, 0);
+        if (cat_futex_wake(&word, 1)) {
+            return true;
+        }
+        return cat_get_last_error_code() != CAT_ENOTSUP;
+    }
+
     bool file_exists(const char *filename)
     {
         std::ifstream file(filename);

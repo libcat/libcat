@@ -255,6 +255,9 @@ namespace testing
     bool has_debugger(void);
     const char *get_debugger_name(void);
 
+    /* false when the platform has no wait on an address */
+    bool futex_available(void);
+
     bool file_exists(const char *filename);
     std::string file_get_contents(const char *filename);
     bool file_put_contents(const char *filename, const std::string content);

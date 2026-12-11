@@ -99,6 +99,7 @@ int futex_woken_count(struct futex_waiter_s *first, struct futex_waiter_s *secon
 /* A value change with a wake ends the wait of one thread. */
 TEST(cat_futex, a_waiter_wakes_when_the_value_changes)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_futex_t word;
     cat_atomic_int32_init(&word, 0);
 
@@ -138,6 +139,7 @@ TEST(cat_futex, a_wait_with_a_zero_timeout_reports_the_changed_value)
 /* A wait without a timeout sleeps until a wake arrives. */
 TEST(cat_futex, a_wait_without_a_timeout_sleeps_until_a_wake)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_futex_t word;
     cat_atomic_int32_init(&word, 0);
 
@@ -156,6 +158,7 @@ TEST(cat_futex, a_wait_without_a_timeout_sleeps_until_a_wake)
 /* A value that stays the same makes the wait run into its timeout. */
 TEST(cat_futex, a_wait_times_out)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_futex_t word;
     cat_atomic_int32_init(&word, 0);
 
@@ -174,6 +177,7 @@ TEST(cat_futex, a_wait_times_out)
 /* A wake succeeds when nobody waits, so a caller needs no waiter count. */
 TEST(cat_futex, a_wake_without_a_waiter_succeeds)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_futex_t word;
     cat_atomic_int32_init(&word, 0);
 
@@ -184,6 +188,7 @@ TEST(cat_futex, a_wake_without_a_waiter_succeeds)
 /* The count limits the wake, and a negative count releases the others. */
 TEST(cat_futex, a_wake_releases_only_the_counted_waiters)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_futex_t word;
     cat_atomic_int32_init(&word, 0);
 
@@ -215,6 +220,7 @@ TEST(cat_futex, a_wake_releases_only_the_counted_waiters)
 /* A count of zero wakes nobody, so the waiter keeps its sleep. */
 TEST(cat_futex, a_wake_of_zero_leaves_the_waiter_asleep)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_futex_t word;
     cat_atomic_int32_init(&word, 0);
 
@@ -290,6 +296,7 @@ TEST(cat_futex, compare_exchange_exchanges_once_and_keeps_the_value)
  */
 TEST(cat_futex, a_wake_reaches_a_forked_child)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_shm_t *shm = cat_shm_create_anonymous(sizeof(cat_futex_t) * 2);
     ASSERT_NE(shm, nullptr);
     DEFER(cat_shm_detach(shm));

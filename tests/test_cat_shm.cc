@@ -108,6 +108,7 @@ void shm_waiter_run(void *data)
  */
 TEST(cat_shm, two_threads_share_an_anonymous_mapping)
 {
+    SKIP_IF_(!futex_available(), "No wait on an address on this platform");
     cat_shm_t *shm = cat_shm_create_anonymous(sizeof(cat_futex_t));
     ASSERT_NE(shm, nullptr);
     DEFER(cat_shm_detach(shm));
@@ -470,7 +471,11 @@ TEST(cat_shm, an_attach_reports_an_object_that_does_not_fit)
     int fd = shm_open(path.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
     ASSERT_NE(fd, -1);
     DEFER(shm_unlink(path.c_str()));
-    ASSERT_EQ(ftruncate(fd, (off_t) 1 << 50), 0);
+    if (ftruncate(fd, (off_t) 1 << 50) != 0) {
+        /* the filesystem refuses an object this large, so the attach below can
+         * not be exercised */
+        GTEST_SKIP();
+    }
     close(fd);
 
     ASSERT_EQ(cat_shm_attach_named(name.c_str()), nullptr);
