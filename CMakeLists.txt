@@ -948,6 +948,9 @@ endif()
 
 target_compile_definitions(cat PRIVATE ${cat_defines})
 target_compile_options(cat PRIVATE ${cat_cflags})
+if("-fstack-protector" IN_LIST cat_cflags)
+    target_link_options(cat PUBLIC -fstack-protector)
+endif()
 # TODO: Separate public and private
 target_include_directories(cat PRIVATE ${cat_includes})
 target_link_libraries(cat ${cat_libraries})
