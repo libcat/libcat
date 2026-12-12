@@ -125,6 +125,42 @@ TEST(cat_signal, cancel)
 }
 
 #include <fstream>
+#include <sys/resource.h>
+
+#if GTEST_HAS_DEATH_TEST
+TEST(cat_signal, init_failure_frees_handle)
+{
+    ASSERT_EXIT(([&] {
+        struct rlimit original;
+        if (getrlimit(RLIMIT_NOFILE, &original) != 0) {
+            std::exit(2);
+        }
+        int saved_pipefd0 = CAT_EVENT_G(loop).signal_pipefd[0];
+        int saved_pipefd1 = CAT_EVENT_G(loop).signal_pipefd[1];
+        CAT_EVENT_G(loop).signal_pipefd[0] = -1;
+        CAT_EVENT_G(loop).signal_pipefd[1] = -1;
+
+        struct rlimit low_fds = original;
+        low_fds.rlim_cur = 0;
+        if (setrlimit(RLIMIT_NOFILE, &low_fds) != 0) {
+            low_fds.rlim_cur = 1;
+            if (setrlimit(RLIMIT_NOFILE, &low_fds) != 0) {
+                std::exit(3);
+            }
+        }
+        cat_bool_t ok = cat_signal_wait(CAT_SIGUSR1, TEST_IO_TIMEOUT);
+        cat_errno_t err = cat_get_last_error_code();
+        (void) setrlimit(RLIMIT_NOFILE, &original);
+        CAT_EVENT_G(loop).signal_pipefd[0] = saved_pipefd0;
+        CAT_EVENT_G(loop).signal_pipefd[1] = saved_pipefd1;
+
+        if (ok || err != CAT_EMFILE) {
+            std::exit(4);
+        }
+        std::exit(0);
+    }()), testing::ExitedWithCode(0), "");
+}
+#endif
 
 TEST(cat_signal, send_failed)
 {
