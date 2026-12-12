@@ -2616,6 +2616,7 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
     int op = data->op;
 #ifdef CAT_OS_WIN
     // Windows implement
+# define FLOCK_HAVE_NB
 # define FLOCK_CANCELLABLE
     int op_type = op & (CAT_FS_FLOCK_FLAG_SHARED | CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_UNLOCK);
     DWORD le;
@@ -2710,29 +2711,16 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
         goto _done;
     }
 
-    // if LOCK_NB is set, but we donot get lock
-    // we should unlock it after it was done (cancelling lock behavior)
-    // printf("nb wait\n");
-    data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
-    data->ret.error.val.le = CAT_EAGAIN;
+    le = GetLastError();
+    if (le == ERROR_LOCK_VIOLATION) {
+        data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
+        data->ret.error.val.cat_errno = CAT_EAGAIN;
+    } else {
+        data->ret.error.type = CAT_FS_ERROR_WIN32;
+        data->ret.error.val.le = le;
+    }
     data->ret.ret.num = -1;
-
-    // tell calling thread return
-    cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_DONE);
-    cat_async_notify(&data->async);
-
-    DWORD dummy;
-    // BOOL done =
-    GetOverlappedResult(hFile, &overlapped, &dummy, 1);
-    // printf("nb wait done\n");
-    UnlockFileEx(
-        hFile,
-        0,
-        MAXDWORD,
-        MAXDWORD,
-        &overlapped
-    );
-    return;
+    goto _done;
 
 #elif defined(LOCK_EX) && defined(LOCK_SH) && defined(LOCK_UN) && \
     (!defined(CAT_OS_SOLARIS) || defined(__illumos__))

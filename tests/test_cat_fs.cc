@@ -1893,3 +1893,54 @@ TEST(cat_fs, a_failed_nonblocking_flock_reports_again)
     ASSERT_TRUE(holder.unlock());
     ASSERT_EQ(cat_fs_flock(waiter, CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), 0);
 }
+
+TEST(cat_fs, nonblocking_flock_failure_keeps_error_without_async_notify)
+{
+    SKIP_IF_(no_tmp(), "Temp dir not writable");
+
+    std::string fnstr = path_join(TEST_TMP_PATH, "cat_tests_flock_nb_failure");
+    const char *fn = fnstr.c_str();
+    DEFER(cat_fs_unlink(fn));
+    cat_fs_unlink(fn);
+
+    competing_flock_holder_s holder;
+    ASSERT_TRUE(holder.lock(fn));
+
+    int waiter = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR, 0666);
+    ASSERT_GE(waiter, 0);
+    DEFER(cat_fs_close(waiter));
+
+    /* Poison freed system heap blocks around sizeof(cat_fs_flock_data_t) with
+     * an even byte (bit 0 == 0 in uv_async_t.pending) so any stray uv_async_send
+     * on an uninitialized data->async crashes deterministically in Release. */
+    for (int round = 0; round < 8; round++) {
+        void *blocks[8];
+        for (size_t i = 0; i < CAT_ARRAY_SIZE(blocks); i++) {
+            size_t block_size = 128 + i * 64;
+            blocks[i] = cat_sys_malloc(block_size);
+            ASSERT_NE(blocks[i], nullptr);
+            memset(blocks[i], 0xA4, block_size);
+        }
+        for (size_t i = 0; i < CAT_ARRAY_SIZE(blocks); i++) {
+            cat_sys_free(blocks[i]);
+        }
+        ASSERT_EQ(cat_fs_flock(waiter, CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), -1);
+        ASSERT_EQ(cat_get_last_error_code(), CAT_EAGAIN);
+    }
+
+#ifdef CAT_OS_WIN
+    uv_file pipe_fds[2];
+    ASSERT_EQ(uv_pipe(pipe_fds, 0, 0), 0);
+    DEFER({
+        cat_fs_close(pipe_fds[0]);
+        cat_fs_close(pipe_fds[1]);
+    });
+
+    ASSERT_EQ(cat_fs_flock(pipe_fds[0], CAT_FS_FLOCK_FLAG_EXCLUSIVE), -1);
+    cat_errno_t blocking_error = cat_get_last_error_code();
+    ASSERT_NE(blocking_error, CAT_EAGAIN);
+
+    ASSERT_EQ(cat_fs_flock(pipe_fds[0], CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), -1);
+    ASSERT_EQ(cat_get_last_error_code(), blocking_error);
+#endif
+}
