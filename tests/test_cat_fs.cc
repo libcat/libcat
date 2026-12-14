@@ -1944,3 +1944,145 @@ TEST(cat_fs, nonblocking_flock_failure_keeps_error_without_async_notify)
     ASSERT_EQ(cat_get_last_error_code(), blocking_error);
 #endif
 }
+
+namespace {
+
+thread_local volatile unsigned char flock_large_tls_buffer[64 * 1024];
+
+} // namespace
+
+TEST(cat_fs, blocking_flock_succeeds_with_large_tls)
+{
+    SKIP_IF_(no_tmp(), "Temp dir not writable");
+
+    flock_large_tls_buffer[0] = 1;
+    flock_large_tls_buffer[sizeof(flock_large_tls_buffer) - 1] = 2;
+    ASSERT_EQ(flock_large_tls_buffer[0] + flock_large_tls_buffer[sizeof(flock_large_tls_buffer) - 1], 3);
+
+    std::string fnstr = path_join(TEST_TMP_PATH, "cat_tests_flock_large_tls");
+    const char *fn = fnstr.c_str();
+    DEFER(cat_fs_unlink(fn));
+    cat_fs_unlink(fn);
+
+    int fd = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR | CAT_FS_OPEN_FLAG_CREAT, 0666);
+    ASSERT_GE(fd, 0);
+    DEFER(cat_fs_close(fd));
+
+    ASSERT_EQ(cat_fs_flock(fd, CAT_FS_FLOCK_FLAG_EXCLUSIVE), 0) << cat_get_last_error_message();
+    ASSERT_EQ(cat_fs_flock(fd, CAT_FS_FLOCK_FLAG_UNLOCK), 0) << cat_get_last_error_message();
+}
+
+/* Blocking flock spawns its own worker thread so contended locks do not occupy
+ * every threadpool worker and starve the unlock or other filesystem work */
+TEST(cat_fs, contended_blocking_flock_wakes_without_starving_threadpool)
+{
+    SKIP_IF_(no_tmp(), "Temp dir not writable");
+
+    flock_large_tls_buffer[0] = 1;
+    ASSERT_EQ(flock_large_tls_buffer[0] + 0, 1);
+
+    constexpr size_t waiter_count = 6;
+    std::string fnstr = path_join(TEST_TMP_PATH, "cat_tests_flock_contended");
+    const char *fn = fnstr.c_str();
+    cat_fs_unlink(fn);
+    DEFER(cat_fs_unlink(fn));
+
+    cat_file_t waiter_fds[waiter_count];
+    for (size_t i = 0; i < waiter_count; i++) {
+        waiter_fds[i] = CAT_OS_INVALID_FD;
+    }
+    DEFER({
+        for (size_t i = 0; i < waiter_count; i++) {
+            if (waiter_fds[i] != CAT_OS_INVALID_FD) {
+                (void) cat_fs_close(waiter_fds[i]);
+            }
+        }
+    });
+
+    competing_flock_holder_s holder;
+    ASSERT_TRUE(holder.lock(fn));
+
+    for (size_t i = 0; i < waiter_count; i++) {
+        waiter_fds[i] = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR, 0666);
+        ASSERT_NE(waiter_fds[i], CAT_OS_INVALID_FD);
+    }
+
+    size_t entered = 0;
+    size_t completed = 0;
+    size_t active = 0;
+    bool overlap = false;
+    bool finished[waiter_count] = {};
+    cat_coroutine_t *waiters[waiter_count] = {};
+    int lock_results[waiter_count];
+    int unlock_results[waiter_count];
+    for (size_t i = 0; i < waiter_count; i++) {
+        lock_results[i] = -1;
+        unlock_results[i] = -1;
+    }
+
+    wait_group wg;
+    DEFER({
+        (void) holder.unlock();
+        if (!wg(TEST_IO_TIMEOUT)) {
+            for (size_t i = 0; i < waiter_count; i++) {
+                if (!finished[i] && waiters[i] != nullptr) {
+                    (void) cat_coroutine_resume(waiters[i], nullptr, nullptr);
+                }
+            }
+            (void) wg(TEST_IO_TIMEOUT);
+        }
+    });
+
+    for (size_t i = 0; i < waiter_count; i++) {
+        wg++;
+        waiters[i] = co([&, i] {
+            DEFER({
+                finished[i] = true;
+                wg--;
+            });
+            entered++;
+            lock_results[i] = cat_fs_flock(waiter_fds[i], CAT_FS_FLOCK_FLAG_EXCLUSIVE);
+            if (lock_results[i] == 0) {
+                active++;
+                if (active > 1) {
+                    overlap = true;
+                }
+                (void) cat_time_msleep(2);
+                active--;
+                completed++;
+                unlock_results[i] = cat_fs_flock(waiter_fds[i], CAT_FS_FLOCK_FLAG_UNLOCK);
+            }
+        });
+        ASSERT_NE(waiters[i], nullptr);
+    }
+
+    ASSERT_EQ(entered, waiter_count);
+    ASSERT_EQ(completed, 0U);
+
+    for (size_t i = 0; i < waiter_count; i++) {
+        cat_stat_t statbuf;
+        ASSERT_EQ(cat_fs_fstat(waiter_fds[i], &statbuf), 0);
+    }
+    ASSERT_EQ(completed, 0U);
+
+    ASSERT_TRUE(holder.unlock());
+    ASSERT_TRUE(wg(TEST_IO_TIMEOUT));
+
+    ASSERT_EQ(completed, waiter_count);
+    for (size_t i = 0; i < waiter_count; i++) {
+        ASSERT_EQ(lock_results[i], 0);
+        ASSERT_EQ(unlock_results[i], 0);
+    }
+#if !(defined(CAT_OS_SOLARIS) && !defined(__illumos__))
+    /* fcntl locks on Oracle Solaris are per-process rather than per-handle */
+    ASSERT_FALSE(overlap);
+#endif
+}
+
+TEST(cat_fs, blocking_flock_reports_bad_fd_from_worker_thread)
+{
+    ASSERT_EQ(cat_fs_flock(CAT_OS_INVALID_FD, CAT_FS_FLOCK_FLAG_EXCLUSIVE), -1);
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EBADF);
+    ASSERT_EQ(cat_fs_flock(CAT_OS_INVALID_FD, CAT_FS_FLOCK_FLAG_SHARED), -1);
+    ASSERT_EQ(cat_get_last_error_code(), CAT_EBADF);
+}

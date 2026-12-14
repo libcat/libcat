@@ -2883,15 +2883,11 @@ static void cat_fs_flock_cb(cat_data_t *ptr)
     // we do not put blocking flock into thread pool directly,
     // we create another thread to do flock to avoid deadlock when thread pool is full
     // (all threads in pool waiting flock(xx, LOCK_EX), while flock(xx, LOCK_UN) after them in queue)
-    uv_thread_options_t params = {
-        .flags = UV_THREAD_HAS_STACK_SIZE,
-        .stack_size = 4 * cat_getpagesize()
-    };
     /* Set the flag before the thread exists. The thread may finish and notify
      * the loop before this callback returns, and the cleanup of the waiter must
      * already see that there is a thread to join. */
     cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_STARTED);
-    int error = uv_thread_create_ex(&data->tid, &params, cat_fs_orig_flock, data);
+    int error = uv_thread_create(&data->tid, cat_fs_orig_flock, data);
     if (0 != error) {
         // printf("thread failed\n");
         cat_fs_flock_state_clear(data, CAT_FS_FLOCK_STATE_STARTED);
