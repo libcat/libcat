@@ -1017,3 +1017,80 @@ TEST(cat_coroutine, timed_wait_all_still_times_out_when_a_child_is_blocked)
     }, testing::ExitedWithCode(0), "");
 }
 #endif
+
+#ifndef CAT_OS_WIN
+#include <pthread.h>
+#include <signal.h>
+
+/* Signals delivered while coroutines are created, switched, or destroyed must
+ * not be dropped or stranded on inactive sanitizer fibers */
+TEST(cat_coroutine, signal_delivered_during_coroutine_churn)
+{
+    int delivered = 0;
+    uv_signal_t sig = {};
+    ASSERT_EQ(uv_signal_init(&CAT_EVENT_G(loop), &sig), 0);
+    sig.data = &delivered;
+    ASSERT_EQ(uv_signal_start(&sig, [](uv_signal_t *handle, int signum) {
+        EXPECT_EQ(signum, SIGCHLD);
+        (*static_cast<int *>(handle->data))++;
+    }, SIGCHLD), 0);
+    DEFER({
+        uv_signal_stop(&sig);
+        uv_close(reinterpret_cast<uv_handle_t *>(&sig), nullptr);
+        cat_time_delay(0);
+    });
+
+    constexpr int rounds = 128;
+    struct sender_ctx_s {
+        pthread_t target;
+        int ready;
+        int sent;
+        int stop;
+    } sender = { pthread_self(), 0, 0, 0 };
+
+    uv_thread_t thread;
+    ASSERT_EQ(uv_thread_create(&thread, [](void *arg) {
+        auto *s = static_cast<sender_ctx_s *>(arg);
+        for (int round = 1; round <= rounds; round++) {
+            while (__atomic_load_n(&s->ready, __ATOMIC_ACQUIRE) < round) {
+                if (__atomic_load_n(&s->stop, __ATOMIC_ACQUIRE) != 0) {
+                    return;
+                }
+            }
+            volatile int sink = 0;
+            for (int spin = 0; spin < (round % 16) * 200; spin++) {
+                sink = spin;
+            }
+            (void) sink;
+            EXPECT_EQ(pthread_kill(s->target, SIGCHLD), 0);
+            __atomic_store_n(&s->sent, round, __ATOMIC_RELEASE);
+        }
+    }, &sender), 0);
+    DEFER({
+        __atomic_store_n(&sender.stop, 1, __ATOMIC_RELEASE);
+        EXPECT_EQ(uv_thread_join(&thread), 0);
+    });
+
+    for (int round = 1; round <= rounds; round++) {
+        delivered = 0;
+        struct round_arg_s {
+            sender_ctx_s *sender;
+            int round;
+        } rarg = { &sender, round };
+        cat_coroutine_t *c = cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+            auto *arg = static_cast<round_arg_s *>(data);
+            volatile char touch[256] = {};
+            (void) touch;
+            __atomic_store_n(&arg->sender->ready, arg->round, __ATOMIC_RELEASE);
+            return nullptr;
+        }, &rarg);
+        ASSERT_NE(c, nullptr);
+        while (__atomic_load_n(&sender.sent, __ATOMIC_ACQUIRE) < round) {
+        }
+        for (int i = 0; i < 40 && delivered == 0; i++) {
+            ASSERT_EQ(cat_time_delay(1), CAT_RET_OK);
+        }
+        ASSERT_EQ(delivered, 1) << "round " << round;
+    }
+}
+#endif

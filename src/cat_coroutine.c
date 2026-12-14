@@ -78,6 +78,10 @@
 
 #ifdef CAT_COROUTINE_USE_TSAN
 # include <sanitizer/tsan_interface.h>
+# ifndef CAT_OS_WIN
+#  include <pthread.h>
+#  include <signal.h>
+# endif
 #endif
 
 #ifdef CAT_COROUTINE_USE_ASAN
@@ -598,6 +602,37 @@ CAT_API cat_coroutine_switches_t cat_coroutine_get_global_switches(void)
 
 static void cat_coroutine_sync_wait_all_timers(void);
 
+#if defined(CAT_COROUTINE_USE_TSAN) && !defined(CAT_OS_WIN)
+/*
+ * ThreadSanitizer stores pending signals per fiber and discards asynchronous
+ * signals that arrive while __tsan_destroy_fiber() runs. Block asynchronous
+ * signals across fiber creation, switching, and destruction so pending signals
+ * flush first and new signals wait until an active fiber runs
+ */
+static __thread sigset_t cat_coroutine_tsan_switch_sigmask;
+
+static cat_always_inline void cat_coroutine_tsan_signal_block(sigset_t *saved_sigmask)
+{
+    sigset_t block_sigmask;
+    sigfillset(&block_sigmask);
+    sigdelset(&block_sigmask, SIGABRT);
+    sigdelset(&block_sigmask, SIGBUS);
+    sigdelset(&block_sigmask, SIGFPE);
+    sigdelset(&block_sigmask, SIGILL);
+    sigdelset(&block_sigmask, SIGSEGV);
+# ifdef SIGSYS
+    sigdelset(&block_sigmask, SIGSYS);
+# endif
+    sigdelset(&block_sigmask, SIGTRAP);
+    (void) pthread_sigmask(SIG_BLOCK, &block_sigmask, saved_sigmask);
+}
+
+static cat_always_inline void cat_coroutine_tsan_signal_restore(const sigset_t *saved_sigmask)
+{
+    (void) pthread_sigmask(SIG_SETMASK, saved_sigmask, NULL);
+}
+#endif
+
 static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
 {
     cat_coroutine_t *coroutine;
@@ -614,6 +649,11 @@ static void cat_coroutine_context_function(cat_coroutine_transfer_t transfer)
     if (unlikely(coroutine->state == CAT_COROUTINE_STATE_DEAD)) {
         /* coroutine maybe closed after created without executing anything */
         return;
+    }
+#endif
+#if defined(CAT_COROUTINE_USE_TSAN) && !defined(CAT_OS_WIN)
+    if (coroutine->tsan_fiber != NULL) {
+        cat_coroutine_tsan_signal_restore(&cat_coroutine_tsan_switch_sigmask);
     }
 #endif
 #ifdef CAT_COROUTINE_USE_ASAN
@@ -808,7 +848,16 @@ CAT_API cat_coroutine_t *cat_coroutine_create_ex(cat_coroutine_t *coroutine, cat
 #ifdef CAT_COROUTINE_USE_TSAN
     /* Without the fiber ThreadSanitizer sees the coroutine stack as plain
      * memory, so the build still works but the reports are not reliable. */
+# ifndef CAT_OS_WIN
+    do {
+        sigset_t saved_sigmask;
+        cat_coroutine_tsan_signal_block(&saved_sigmask);
+        coroutine->tsan_fiber = __tsan_create_fiber(0);
+        cat_coroutine_tsan_signal_restore(&saved_sigmask);
+    } while (0);
+# else
     coroutine->tsan_fiber = __tsan_create_fiber(0);
+# endif
 #endif
 #ifndef CAT_COROUTINE_USE_THREAD_CONTEXT
     CAT_LOG_DEBUG(COROUTINE, "coroutine_create(function: %p, stack_size: %zu) = R" CAT_COROUTINE_ID_FMT " "
@@ -873,7 +922,14 @@ CAT_API void cat_coroutine_free(cat_coroutine_t *coroutine)
 #endif
 #ifdef CAT_COROUTINE_USE_TSAN
     if (coroutine->tsan_fiber != NULL && coroutine->tsan_fiber != __tsan_get_current_fiber()) {
+# ifndef CAT_OS_WIN
+        sigset_t saved_sigmask;
+        cat_coroutine_tsan_signal_block(&saved_sigmask);
         __tsan_destroy_fiber(coroutine->tsan_fiber);
+        cat_coroutine_tsan_signal_restore(&saved_sigmask);
+# else
+        __tsan_destroy_fiber(coroutine->tsan_fiber);
+# endif
         coroutine->tsan_fiber = NULL;
     }
 #endif
@@ -954,6 +1010,11 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 #ifdef CAT_COROUTINE_USE_TSAN
     /* This must be the last call before the stack switch. */
     if (coroutine->tsan_fiber != NULL) {
+# ifndef CAT_OS_WIN
+        sigset_t saved_sigmask;
+        cat_coroutine_tsan_signal_block(&saved_sigmask);
+        cat_coroutine_tsan_switch_sigmask = saved_sigmask;
+# endif
         __tsan_switch_to_fiber(coroutine->tsan_fiber, 0);
     }
 #endif
@@ -968,6 +1029,11 @@ CAT_API void cat_coroutine_jump_standard(cat_coroutine_t *coroutine, cat_data_t 
 #elif defined(CAT_COROUTINE_USE_BOOST_CONTEXT)
     cat_coroutine_transfer_t transfer = cat_coroutine_context_jump(coroutine->context, data);
     data = transfer.data;
+#endif
+#if defined(CAT_COROUTINE_USE_TSAN) && !defined(CAT_OS_WIN)
+    if (current_coroutine->tsan_fiber != NULL) {
+        cat_coroutine_tsan_signal_restore(&cat_coroutine_tsan_switch_sigmask);
+    }
 #endif
 #ifdef CAT_COROUTINE_USE_USER_TRANSFER_DATA
     data = current_coroutine->transfer_data;
