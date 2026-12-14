@@ -307,9 +307,27 @@ TEST(cat_ssl, x509utils)
         {"basicConstraints", "critical,CA:FALSE"},
         {"subjectAltName", "DNS:localhost,IP:127.0.0.2"},
     };
-    if (OBJ_txt2nid("SM2") != NID_undef) {
+    auto has_ec_curve = [](const char *name) -> bool {
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+        int nid = OBJ_txt2nid(name);
+        if (nid == NID_undef) {
+            return false;
+        }
+        EC_GROUP *group = EC_GROUP_new_by_curve_name(nid);
+        if (group == nullptr) {
+            ERR_clear_error();
+            return false;
+        }
+        EC_GROUP_free(group);
+        return true;
+#else
+        (void) name;
+        return false;
+#endif
+    };
+    if (has_ec_curve("SM2")) {
         clientConfig["keyType"] = "ECSM2";
-    } else if (OBJ_txt2nid("secp384r1") != NID_undef) {
+    } else if (has_ec_curve("secp384r1")) {
         clientConfig["keyType"] = "ECsecp384r1";
     } else {
         clientConfig["keyType"] = "RSA2048";
