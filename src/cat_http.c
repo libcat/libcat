@@ -609,6 +609,9 @@ CAT_API cat_bool_t cat_http_parser_execute(cat_http_parser_t *parser, const char
         }
     }
     if (unlikely(!ret)) {
+        parser->event = CAT_HTTP_PARSER_EVENT_NONE;
+        parser->data = NULL;
+        parser->data_length = 0;
         if (!(parser->internal_flags & CAT_HTTP_PARSER_INTERNAL_FLAG_HAS_PREVIOUS_ERROR)) {
             cat_http_parser_update_last_error(error, "HTTP-Parser execute failed: %s", llhttp_get_error_reason(&parser->llhttp));
         } else {
@@ -626,6 +629,12 @@ CAT_API cat_bool_t cat_http_parser_execute(cat_http_parser_t *parser, const char
         // reset multipart-parser
         parser->multipart_state = CAT_MULTIPART_HEADER_FIELD_STATE_START;
         cat_http_parser_multipart_parse_content_type_init(parser);
+    }
+
+    if (parser->events != CAT_HTTP_PARSER_EVENTS_NONE &&
+        !(parser->event & CAT_HTTP_PARSER_EVENT_FLAG_DATA)) {
+        parser->data = NULL;
+        parser->data_length = 0;
     }
 
     CAT_LOG_DEBUG_VA_WITH_LEVEL(HTTP, 2, {
@@ -700,6 +709,12 @@ CAT_API cat_bool_t cat_http_parser_should_keep_alive(const cat_http_parser_t *pa
 CAT_API cat_bool_t cat_http_parser_finish(cat_http_parser_t *parser)
 {
     cat_http_parser_internal_errno_t error;
+
+    parser->previous_event = parser->event;
+    parser->event = CAT_HTTP_PARSER_EVENT_NONE;
+    parser->data = NULL;
+    parser->data_length = 0;
+    parser->parsed_length = 0;
 
     if (parser->multipart_state == CAT_MULTIPART_IN_BODY || parser->multipart_state == CAT_MULTIPART_IN_EPILOGUE) {
         cat_http_parser_throw_error(return cat_false, CAT_HTTP_PARSER_E_MULTIPART, "Incomplete multipart body");

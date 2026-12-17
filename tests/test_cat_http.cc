@@ -1976,3 +1976,63 @@ TEST(cat_http_parser, multipart_content_length_request_is_supported)
         ASSERT_EQ(value, "value");
     }
 }
+
+TEST(cat_http_parser, clears_stale_data_on_non_data_event_error_and_finish)
+{
+    cat_http_parser_t parser;
+
+    // 1. Non-data event after a data event clears data and data_length
+    const std::string req = "GET /ok HTTP/1.1\r\nHost: x\r\n\r\n";
+    ASSERT_EQ(cat_http_parser_create(&parser), &parser);
+    cat_http_parser_set_events(&parser, CAT_HTTP_PARSER_EVENT_URL | CAT_HTTP_PARSER_EVENT_HEADERS_COMPLETE);
+    size_t offset = 0;
+    ASSERT_TRUE(cat_http_parser_execute(&parser, req.data(), req.size()));
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_URL);
+    ASSERT_NE(cat_http_parser_get_data(&parser), nullptr);
+    ASSERT_GT(cat_http_parser_get_data_length(&parser), 0U);
+    offset += cat_http_parser_get_parsed_length(&parser);
+    ASSERT_TRUE(cat_http_parser_execute(&parser, req.data() + offset, req.size() - offset));
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_HEADERS_COMPLETE);
+    ASSERT_EQ(cat_http_parser_get_data(&parser), nullptr);
+    ASSERT_EQ(cat_http_parser_get_data_length(&parser), 0U);
+
+    // 2a. Failed execute without firing any callback clears stale URL event and data
+    const std::string partial = "GET /ok HTTP/1.1\r\n";
+    ASSERT_EQ(cat_http_parser_create(&parser), &parser);
+    cat_http_parser_set_events(&parser, CAT_HTTP_PARSER_EVENT_URL);
+    ASSERT_TRUE(cat_http_parser_execute(&parser, partial.data(), partial.size()));
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_URL);
+    ASSERT_NE(cat_http_parser_get_data(&parser), nullptr);
+    const std::string bad_immediate = "BAD/1.1\r\n";
+    ASSERT_FALSE(cat_http_parser_execute(&parser, bad_immediate.data(), bad_immediate.size()));
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_NONE);
+    ASSERT_EQ(cat_http_parser_get_data(&parser), nullptr);
+    ASSERT_EQ(cat_http_parser_get_data_length(&parser), 0U);
+
+    // 2b. Failed execute after an unsubscribed intermediate callback (on_protocol) clears event and data
+    ASSERT_EQ(cat_http_parser_create(&parser), &parser);
+    cat_http_parser_set_events(&parser, CAT_HTTP_PARSER_EVENT_URL);
+    ASSERT_TRUE(cat_http_parser_execute(&parser, partial.data(), partial.size()));
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_URL);
+    const std::string bad_proto = "Invalid Header Without Colon\r\n\r\n";
+    ASSERT_FALSE(cat_http_parser_execute(&parser, bad_proto.data(), bad_proto.size()));
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_NONE);
+    ASSERT_EQ(cat_http_parser_get_data(&parser), nullptr);
+    ASSERT_EQ(cat_http_parser_get_data_length(&parser), 0U);
+
+    // 3. finish() clears event, data, data_length, and parsed_length and saves previous_event
+    const std::string resp = "HTTP/1.1 200 OK\r\n\r\nhi";
+    ASSERT_EQ(cat_http_parser_create(&parser), &parser);
+    cat_http_parser_set_type(&parser, CAT_HTTP_PARSER_TYPE_RESPONSE);
+    cat_http_parser_set_events(&parser, CAT_HTTP_PARSER_EVENT_BODY | CAT_HTTP_PARSER_EVENT_MESSAGE_COMPLETE);
+    ASSERT_TRUE(cat_http_parser_execute(&parser, resp.data(), resp.size()));
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_BODY);
+    ASSERT_EQ(cat_http_parser_get_data_length(&parser), 2U);
+    ASSERT_GT(cat_http_parser_get_parsed_length(&parser), 0U);
+    ASSERT_TRUE(cat_http_parser_finish(&parser));
+    ASSERT_EQ(cat_http_parser_get_previous_event(&parser), CAT_HTTP_PARSER_EVENT_BODY);
+    ASSERT_EQ(cat_http_parser_get_event(&parser), CAT_HTTP_PARSER_EVENT_MESSAGE_COMPLETE);
+    ASSERT_EQ(cat_http_parser_get_data(&parser), nullptr);
+    ASSERT_EQ(cat_http_parser_get_data_length(&parser), 0U);
+    ASSERT_EQ(cat_http_parser_get_parsed_length(&parser), 0U);
+}
