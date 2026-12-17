@@ -2681,6 +2681,12 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
         DWORD lock_flags = LOCKFILE_FAIL_IMMEDIATELY |
             ((CAT_FS_FLOCK_FLAG_EXCLUSIVE == op_type) ? LOCKFILE_EXCLUSIVE_LOCK : 0);
         while (1) {
+            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+                data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
+                data->ret.error.val.cat_errno = CAT_ECANCELED;
+                data->ret.ret.num = -1;
+                goto _done;
+            }
             memset(&overlapped, 0, sizeof(overlapped));
             if (LockFileEx(hFile, lock_flags, 0, MAXDWORD, MAXDWORD, &overlapped)) {
                 data->ret.ret.num = 0;
@@ -2690,12 +2696,6 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
             if (le != ERROR_LOCK_VIOLATION) {
                 data->ret.error.type = CAT_FS_ERROR_WIN32;
                 data->ret.error.val.le = le;
-                data->ret.ret.num = -1;
-                goto _done;
-            }
-            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
-                data->ret.error.type = CAT_FS_ERROR_CAT_ERRNO;
-                data->ret.error.val.cat_errno = CAT_ECANCELED;
                 data->ret.ret.num = -1;
                 goto _done;
             }
@@ -2755,6 +2755,12 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
          * a shutdown can stop */
         operation |= LOCK_NB;
         while (1) {
+            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+                data->ret.ret.num = -1;
+                data->ret.error.type = CAT_FS_ERROR_ERRNO;
+                data->ret.error.val.error = ECANCELED;
+                goto _done;
+            }
             if (flock(fd, operation) == 0) {
                 data->ret.ret.num = 0;
                 data->ret.error.type = CAT_FS_ERROR_NONE;
@@ -2764,12 +2770,6 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
                 data->ret.ret.num = -1;
                 data->ret.error.type = CAT_FS_ERROR_ERRNO;
                 data->ret.error.val.error = errno;
-                goto _done;
-            }
-            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
-                data->ret.ret.num = -1;
-                data->ret.error.type = CAT_FS_ERROR_ERRNO;
-                data->ret.error.val.error = ECANCELED;
                 goto _done;
             }
             uv_sleep(1);
@@ -2805,6 +2805,12 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
         /* a blocking fcntl can not be interrupted, so wait in a poll loop that
          * a shutdown can stop */
         while (1) {
+            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
+                data->ret.ret.num = -1;
+                data->ret.error.type = CAT_FS_ERROR_ERRNO;
+                data->ret.error.val.error = ECANCELED;
+                goto _done;
+            }
             if (fcntl(fd, F_SETLK, &lbuf) != -1) {
                 data->ret.ret.num = 0;
                 data->ret.error.type = CAT_FS_ERROR_NONE;
@@ -2814,12 +2820,6 @@ static void cat_fs_orig_flock(cat_data_t *ptr)
                 data->ret.ret.num = -1;
                 data->ret.error.type = CAT_FS_ERROR_ERRNO;
                 data->ret.error.val.error = errno;
-                goto _done;
-            }
-            if (cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_CANCELLED)) {
-                data->ret.ret.num = -1;
-                data->ret.error.type = CAT_FS_ERROR_ERRNO;
-                data->ret.error.val.error = ECANCELED;
                 goto _done;
             }
             uv_sleep(1);
@@ -3039,6 +3039,7 @@ static cat_always_inline int cat_fs_flock_impl(cat_file_t fd, cat_fs_flock_flags
             return -1;
         }
         if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_flock_cb, cat_fs_flock_work_done, data, CAT_TIMEOUT_FOREVER)) {
+            cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_CANCELLED);
             data->flags |= CAT_FS_FLOCK_FLAG_WORK_ABANDONED;
             if ((data->flags & CAT_FS_FLOCK_FLAG_WORK_DONE) &&
                 !cat_fs_flock_state_has(data, CAT_FS_FLOCK_STATE_STARTED | CAT_FS_FLOCK_STATE_WORK_NOTIFIED)) {
@@ -3050,6 +3051,7 @@ static cat_always_inline int cat_fs_flock_impl(cat_file_t fd, cat_fs_flock_flags
             return -1;
         }
         if (!cat_async_wait_and_close(&data->async, cat_fs_flock_data_cleanup, CAT_TIMEOUT_FOREVER)) {
+            cat_fs_flock_state_add(data, CAT_FS_FLOCK_STATE_CANCELLED);
             data->shutdown_task = cat_event_register_runtime_shutdown_task(cat_fs_flock_shutdown, data);
             return -1;
         }

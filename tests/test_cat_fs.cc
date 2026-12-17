@@ -2177,3 +2177,50 @@ TEST(cat_fs, canceled_mkstemp_closes_fd_like_uv)
     // Match libuv: closing the fd does not unlink the created temporary file
     ASSERT_EQ(cat_fs_access(created.c_str(), F_OK), 0);
 }
+
+TEST(cat_fs, canceled_blocking_flock_does_not_acquire_lock_later)
+{
+    SKIP_IF_(no_tmp(), "Temp dir not writable");
+
+    std::string fnstr = path_join(TEST_TMP_PATH, "cat_tests_flock_cancel_stop");
+    const char *fn = fnstr.c_str();
+    cat_fs_unlink(fn);
+    DEFER(cat_fs_unlink(fn));
+
+    competing_flock_holder_s holder;
+    ASSERT_TRUE(holder.lock(fn));
+
+    int fd = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR, 0600);
+    ASSERT_GE(fd, 0);
+    DEFER(cat_fs_close(fd));
+
+    int ret = 0;
+    cat_errno_t err = 0;
+    cat_coroutine_t *waiter = co([&] {
+        ret = cat_fs_flock(fd, CAT_FS_FLOCK_FLAG_EXCLUSIVE);
+        err = cat_get_last_error_code();
+    });
+    ASSERT_NE(waiter, nullptr);
+
+    (void) cat_time_msleep(15);
+    ASSERT_TRUE(cat_coroutine_resume(waiter, nullptr, nullptr));
+    ASSERT_EQ(ret, -1);
+    ASSERT_EQ(err, CAT_ECANCELED);
+
+    // Let the canceled worker observe CAT_FS_FLOCK_STATE_CANCELLED and exit
+    (void) cat_time_msleep(20);
+    ASSERT_TRUE(holder.unlock());
+    (void) cat_time_msleep(20);
+
+#if defined(CAT_OS_SOLARIS) && !defined(__illumos__)
+    // Oracle Solaris fcntl locks are per-process, so probe from a child process (F_SETLK is non-blocking)
+    competing_flock_holder_s probe;
+    ASSERT_TRUE(probe.lock(fn));
+#else
+    int probe = cat_fs_open(fn, CAT_FS_OPEN_FLAG_RDWR, 0600);
+    ASSERT_GE(probe, 0);
+    DEFER(cat_fs_close(probe));
+    ASSERT_EQ(cat_fs_flock(probe, CAT_FS_FLOCK_FLAG_EXCLUSIVE | CAT_FS_FLOCK_FLAG_NONBLOCK), 0);
+    ASSERT_EQ(cat_fs_flock(probe, CAT_FS_FLOCK_FLAG_UNLOCK), 0);
+#endif
+}
