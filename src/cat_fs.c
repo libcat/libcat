@@ -151,12 +151,18 @@ static void cat_fs_callback(uv_fs_t *fs)
         cat_coroutine_t *coroutine = context->coroutine;
         context->coroutine = NULL;
         cat_coroutine_schedule(coroutine, FS, "File-System");
-    } else if (fs->fs_type == UV_FS_OPEN && fs->result >= 0) {
+    } else if ((fs->fs_type == UV_FS_OPEN || fs->fs_type == UV_FS_MKSTEMP) && fs->result >= 0) {
         // A canceled waiter cannot claim the opened fd. Reuse the request to close
-        // it asynchronously before releasing the context.
+        // it asynchronously before releasing the context
         uv_file fd = (uv_file) fs->result;
         uv_fs_req_cleanup(fs);
         (void) uv_fs_close(fs->loop, fs, fd, cat_fs_callback);
+        return;
+    } else if (fs->fs_type == UV_FS_OPENDIR && fs->result >= 0 && fs->ptr != NULL) {
+        uv_dir_t *dir = (uv_dir_t *) fs->ptr;
+        fs->ptr = NULL;
+        uv_fs_req_cleanup(fs);
+        (void) uv_fs_closedir(fs->loop, fs, dir, cat_fs_callback);
         return;
     }
 
@@ -1792,6 +1798,7 @@ static void cat_fs_async_closedir(void *ptr)
 {
     uv_dir_t *dir = (uv_dir_t *) calloc(1, sizeof(*dir));
     if (dir == NULL) {
+        (void) closedir((DIR *) ptr);
         return;
     }
     dir->dir = ptr;
@@ -1811,6 +1818,7 @@ static void cat_fs_async_closedir(void *ptr)
 #if CAT_ALLOC_HANDLE_ERRORS
     _malloc_context_error:
 #endif
+    (void) closedir((DIR *) ptr);
     free(dir);
 }
 

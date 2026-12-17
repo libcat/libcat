@@ -2086,3 +2086,94 @@ TEST(cat_fs, blocking_flock_reports_bad_fd_from_worker_thread)
     ASSERT_EQ(cat_fs_flock(CAT_OS_INVALID_FD, CAT_FS_FLOCK_FLAG_SHARED), -1);
     ASSERT_EQ(cat_get_last_error_code(), CAT_EBADF);
 }
+
+TEST(cat_fs, canceled_mkstemp_closes_fd_like_uv)
+{
+    SKIP_IF_(no_tmp(), "Temp dir not writable");
+
+    std::string dir = get_random_path();
+    ASSERT_EQ(cat_fs_mkdir(dir.c_str(), 0700), 0);
+    std::string created;
+    DEFER({
+        if (!created.empty()) {
+            (void) cat_fs_unlink(created.c_str());
+        }
+        (void) cat_fs_rmdir(dir.c_str());
+    });
+
+    auto find_created = [&]() -> std::string {
+        uv_fs_t scan_req;
+        int n = uv_fs_scandir(nullptr, &scan_req, dir.c_str(), 0, nullptr);
+        std::string found;
+        if (n > 0) {
+            uv_dirent_t ent;
+            while (uv_fs_scandir_next(&scan_req, &ent) != UV_EOF) {
+                found = path_join(dir, ent.name);
+                break;
+            }
+        }
+        uv_fs_req_cleanup(&scan_req);
+        return found;
+    };
+
+    // Warm up the event loop so the probe fd stays free until mkstemp runs
+    cat_file_t sentinel = cat_fs_open(dir.c_str(), CAT_FS_OPEN_FLAG_RDONLY);
+    if (sentinel >= 0) {
+        ASSERT_EQ(cat_fs_close(sentinel), 0);
+    }
+    uv_fs_t probe_req;
+    std::string probe_file = path_join(dir, "probe");
+    int expected_fd = uv_fs_open(nullptr, &probe_req, probe_file.c_str(),
+        CAT_FS_OPEN_FLAG_CREAT | CAT_FS_OPEN_FLAG_RDWR, 0600, nullptr);
+    uv_fs_req_cleanup(&probe_req);
+    ASSERT_GE(expected_fd, 0);
+    uv_fs_t close_req;
+    ASSERT_EQ(uv_fs_close(nullptr, &close_req, expected_fd, nullptr), 0);
+    uv_fs_req_cleanup(&close_req);
+    uv_fs_t unlink_req;
+    ASSERT_EQ(uv_fs_unlink(nullptr, &unlink_req, probe_file.c_str(), nullptr), 0);
+    uv_fs_req_cleanup(&unlink_req);
+
+    std::string tpl = path_join(dir, "mkstemp.XXXXXX");
+    int ret = 0;
+    cat_errno_t err = 0;
+    cat_coroutine_t *waiter = co([&] {
+        ret = cat_fs_mkstemp(tpl.c_str());
+        err = cat_get_last_error_code();
+    });
+    ASSERT_NE(waiter, nullptr);
+
+    // Wait on the OS thread without yielding so the worker finishes before cancellation
+    for (int i = 0; i < 2000 && created.empty(); i++) {
+        created = find_created();
+        if (created.empty()) {
+            uv_sleep(1);
+        }
+    }
+    ASSERT_FALSE(created.empty());
+
+    ASSERT_TRUE(cat_coroutine_resume(waiter, nullptr, nullptr));
+    ASSERT_EQ(ret, -1);
+    ASSERT_EQ(err, CAT_ECANCELED);
+
+    // Yield until the async uv_fs_close callback releases the descriptor
+    int reopened_fd = -1;
+    for (int i = 0; i < 200; i++) {
+        (void) cat_time_msleep(5);
+        uv_fs_t check_req;
+        reopened_fd = uv_fs_open(nullptr, &check_req, created.c_str(),
+            CAT_FS_OPEN_FLAG_RDONLY, 0, nullptr);
+        uv_fs_req_cleanup(&check_req);
+        if (reopened_fd >= 0) {
+            uv_fs_t check_close;
+            (void) uv_fs_close(nullptr, &check_close, reopened_fd, nullptr);
+            uv_fs_req_cleanup(&check_close);
+            if (reopened_fd == expected_fd) {
+                break;
+            }
+        }
+    }
+    ASSERT_EQ(reopened_fd, expected_fd);
+    // Match libuv: closing the fd does not unlink the created temporary file
+    ASSERT_EQ(cat_fs_access(created.c_str(), F_OK), 0);
+}
