@@ -684,6 +684,7 @@ if (1)
       list(APPEND uv_libraries kstat nsl sendfile socket)
       list(APPEND uv_sources
         ${uv_dir}/src/unix/no-proctitle.c
+        ${uv_dir}/src/unix/random-getrandom.c
         ${uv_dir}/src/unix/sunos.c)
     endif()
 
