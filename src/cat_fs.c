@@ -1873,13 +1873,15 @@ static cat_always_inline cat_dir_t *cat_fs_opendir_impl(const char *path)
     }
 #endif
     memset(&data->ret, 0, sizeof(data->ret));
-    data->canceled = cat_false;
+    /* cat_work() runs the cleanup before it returns when the request is refused,
+     * so the cleanup owns the result until this caller claims it below */
+    data->canceled = cat_true;
     data->path = cat_strdup(path);
     if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_opendir_cb, cat_fs_opendir_free, data, CAT_TIMEOUT_FOREVER)) {
-        // canceled, tell freer close handle
-        data->canceled = cat_true;
+        // canceled or refused, freer closes handle
         return NULL;
     }
+    data->canceled = cat_false;
     cat_fs_work_check_error(&data->ret.error, "opendir");
     if (CAT_FS_ERROR_NONE != data->ret.error.type) {
         return NULL;
@@ -1997,12 +1999,13 @@ static cat_always_inline cat_dirent_t *cat_fs_readdir_impl(cat_dir_t *dir)
 #endif
     memset(data, 0, sizeof(*data));
     data->dir = uv_dir->dir;
-    data->canceled = cat_false;
+    /* see cat_fs_opendir_impl(): the cleanup closes the dir unless it is claimed back */
+    data->canceled = cat_true;
     if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_readdir_cb, cat_fs_readdir_free, data, CAT_TIMEOUT_FOREVER)) {
         uv_dir->dir = NULL;
-        data->canceled = cat_true;
         return NULL;
     }
+    data->canceled = cat_false;
     if (CAT_FS_ERROR_EOF == data->ret.error.type) {
         cat_clear_last_error();
         return NULL;
@@ -2062,11 +2065,13 @@ static cat_always_inline void cat_fs_rewinddir_impl(cat_dir_t *dir)
     }
 #endif
     data->dir = uv_dir->dir;
-    data->canceled = cat_false;
+    /* see cat_fs_opendir_impl(): the cleanup closes the dir unless it is claimed back */
+    data->canceled = cat_true;
     if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_rewinddir_cb, cat_fs_rewinddir_free, data, CAT_TIMEOUT_FOREVER)) {
-        data->canceled = cat_true;
         uv_dir->dir = NULL;
+        return;
     }
+    data->canceled = cat_false;
 }
 
 typedef struct cat_fs_closedir_data_s {
@@ -2235,14 +2240,16 @@ static cat_always_inline cat_dir_t *cat_fs_opendir_impl(const char *_path)
     }
 #endif
     memset(&data->ret, 0, sizeof(data->ret));
-    data->canceled = cat_false;
+    /* cat_work() runs the cleanup before it returns when the request is refused,
+     * so the cleanup owns the result until this caller claims it below */
+    data->canceled = cat_true;
     data->path = cat_strdup(path);
     data->ret.ret.handle = INVALID_HANDLE_VALUE;
     if (!cat_work(CAT_WORK_KIND_FAST_IO, cat_fs_opendir_cb, cat_fs_opendir_free, data, CAT_TIMEOUT_FOREVER)) {
-        // canceled, tell freer close handle
-        data->canceled = cat_true;
+        // canceled or refused, freer closes handle
         return NULL;
     }
+    data->canceled = cat_false;
     cat_fs_work_check_error(&data->ret.error, "opendir");
     if (CAT_FS_ERROR_NONE != data->ret.error.type) {
         return NULL;
