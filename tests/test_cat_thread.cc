@@ -1603,14 +1603,21 @@ TEST(cat_thread, losing_joiner_does_not_touch_thread_freed_by_winner)
     EXPECT_EQ(results[0] + results[1], 1);
 }
 
+/* The winner waits only for the joiners that already entered cat_thread_join(),
+ * so the thread must not exit before both of them did: a joiner that starts
+ * later would read the object that the winner has freed */
 TEST(cat_thread, losing_os_thread_joiner_does_not_touch_thread_freed_by_winner)
 {
     for (int round = 0; round < 50; round++) {
         cat_thread_t *thread = (cat_thread_t *) cat_malloc(sizeof(*thread));
         ASSERT_NE(thread, nullptr);
-        ASSERT_TRUE(cat_thread_create(thread, [](void *) {
-            cat_sys_usleep(2000);
-        }, nullptr));
+        ASSERT_TRUE(cat_thread_create(thread, [](void *data) {
+            auto *self = static_cast<cat_thread_t *>(data);
+            cat_msec_t deadline = cat_time_msec() + TEST_IO_TIMEOUT;
+            while (cat_atomic_uint32_load(&self->joiners) != 2 && cat_time_msec() < deadline) {
+                cat_sys_usleep(100);
+            }
+        }, thread));
 
         cat_bool_t results[2] = { cat_false, cat_false };
         struct join_arg_s {
