@@ -426,7 +426,8 @@ static const char *cat_test_atomic_bare_worker(cat_test_atomic_bare_thread_t *se
     }
     context->slots[index].index = self->index;
     context->slots[index].value = (uint64_t) self->index ^ UINT64_C(0xa5a5a5a5);
-    cat_atomic_int32_store_at_explicit(&context->published, index + 1, CAT_ATOMIC_MEMORY_ORDER_RELEASE);
+    /* the last thread to get here need not hold the highest index, so count instead of storing it */
+    (void) cat_atomic_int32_fetch_add_at_explicit(&context->published, 1, CAT_ATOMIC_MEMORY_ORDER_RELEASE);
     for (int round = 0; round < CAT_TEST_ATOMIC_BARE_ROUNDS; round++) {
         cat_atomic_int32_fetch_add_at_explicit(&context->count, 1, CAT_ATOMIC_MEMORY_ORDER_ACQ_REL);
     }
