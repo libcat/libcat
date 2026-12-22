@@ -462,7 +462,14 @@ extern "C"
     }
     void __asan_on_error(void)
     {
+#ifndef CAT_OS_WIN
         FAIL() << "Encountered an address sanitizer error";
+#else
+        /* ASan holds the lock of its thread registry here, and GoogleTest starts a
+         * thread on Windows the first time another thread reports a failure. That
+         * CreateThread() waits for the same lock, so the report never comes out.
+         * ASan ends the process after the report, which fails the run as well */
+#endif
     }
     void __tsan_on_report()
     {
