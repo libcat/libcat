@@ -317,7 +317,7 @@ static const char *cat_fs_wcs2mbs(LPCWSTR wcs)
 
 static const char *cat_fs_win_strerror(DWORD le)
 {
-    LPVOID temp_msg;
+    LPVOID temp_msg = NULL;
     // DWORD len_msg =
     FormatMessageW(
         FORMAT_MESSAGE_ALLOCATE_BUFFER |
@@ -330,6 +330,10 @@ static const char *cat_fs_win_strerror(DWORD le)
         0, // bufsiz: 0
         NULL // va_args
     );
+    if (temp_msg == NULL) {
+        /* the system has no text for this code */
+        return NULL;
+    }
     const char *msg = cat_fs_wcs2mbs((LPWSTR) temp_msg);
     LocalFree(temp_msg);
     return msg;
@@ -352,6 +356,11 @@ static inline const char *cat_fs_error_msg(cat_fs_error_t *e)
         case CAT_FS_ERROR_WIN32:
             e->msg_free = CAT_FS_FREER_HEAP_FREE;
             e->msg = cat_fs_win_strerror(e->val.le);
+            if (e->msg == NULL) {
+                /* no text for the code, or its conversion failed */
+                e->msg_free = CAT_FS_FREER_NONE;
+                e->msg = "Unknown error";
+            }
             break;
 #endif // CAT_OS_WIN
         case CAT_FS_ERROR_ERRNO:
