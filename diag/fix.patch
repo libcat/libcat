@@ -1,0 +1,38 @@
+--- src/cat_time.c	2026-12-27 02:11:25
++++ src/cat_time.c	2026-12-27 02:11:24
+@@ -165,6 +165,17 @@
+     cat_coroutine_schedule(coroutine, TIME, "Timer interrupted");
+ }
+ 
++/* On Linux libuv reads the loop time from CLOCK_MONOTONIC_COARSE, which stands
++ * still between two kernel ticks. A deadline based on it lies too early by the
++ * age of the last tick, so add that age to the timeout. */
++static uint64_t cat_timer_compensate(uint64_t msec)
++{
++    uint64_t now = uv_hrtime() / (1000 * 1000);
++    uint64_t loop_now = uv_now(&CAT_EVENT_G(loop));
++
++    return now > loop_now ? msec + (now - loop_now) : msec;
++}
++
+ static cat_timer_t *cat_timer_wait(cat_msec_t msec, cat_time_flags_t flags)
+ {
+     cat_timer_t *timer;
+@@ -184,7 +195,7 @@
+      * refreshes while it runs. Without this, the first timer armed after the loop went
+      * idle gets a stale base and fires immediately */
+     uv_update_time(&CAT_EVENT_G(loop));
+-    (void) uv_timer_start(&timer->timer, cat_timer_callback, msec, 0);
++    (void) uv_timer_start(&timer->timer, cat_timer_callback, cat_timer_compensate(msec), 0);
+     if (flags & CAT_TIME_FLAG_UNREFED) {
+         /* the waiter of this timer has another way to be woken, so the timer
+          * must not keep the loop alive on its own */
+@@ -575,7 +586,7 @@
+     /* uv_timer_start computes the deadline from loop->time, which the scheduler
+      * only refreshes while it runs */
+     uv_update_time(&CAT_EVENT_G(loop));
+-    (void) uv_timer_start(&timer->handle, cat_time_timeout_callback, (uint64_t) after, 0);
++    (void) uv_timer_start(&timer->handle, cat_time_timeout_callback, cat_timer_compensate((uint64_t) after), 0);
+ 
+     return timer;
+ }
