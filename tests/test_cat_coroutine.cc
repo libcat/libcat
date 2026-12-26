@@ -916,6 +916,28 @@ TEST(cat_coroutine, wait_all_with_a_zero_timeout_reports_the_state)
     ASSERT_TRUE(cat_coroutine_wait_all_ex(0));
 }
 
+/* A timed wait_all asks whether the others finished. Once they did, it must not
+ * time out because another waiter woke first and got busy again. */
+TEST(cat_coroutine, timed_wait_all_ignores_the_work_another_waiter_starts)
+{
+    bool woken = false;
+
+    /* it queues before the main coroutine, so it is woken first */
+    cat_coroutine_t *waiter = co([&] {
+        woken = cat_coroutine_wait_all();
+        /* stay busy until the main coroutine is back */
+        (void) cat_coroutine_yield(nullptr, nullptr);
+    });
+    ASSERT_NE(waiter, nullptr);
+    DEFER(cat_coroutine_resume(waiter, nullptr, nullptr));
+    co([] {
+        cat_time_msleep(10);
+    });
+
+    ASSERT_TRUE(cat_coroutine_wait_all_ex(TEST_IO_TIMEOUT));
+    ASSERT_TRUE(woken);
+}
+
 /* A wake resumes the waiter, but it does not mean the work is done. */
 TEST(cat_coroutine, wait_all_is_not_satisfied_by_a_wake)
 {
@@ -985,6 +1007,91 @@ TEST(cat_coroutine, stop_then_shutdown_with_a_child_that_waits_all)
         }
         if (!cat_runtime_shutdown_all()) {
             std::exit(3);
+        }
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+
+/* The scheduler must stay open until a child that wait_all woke together with
+ * the closing coroutine has done its remaining work. */
+TEST(cat_coroutine, stopping_with_a_child_that_works_after_waiting_all)
+{
+    ASSERT_EXIT({
+        start_coroutine_death_watchdog();
+        bool finished = false;
+        cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+            if (cat_coroutine_wait_all() && cat_time_msleep(10) == 0) {
+                *static_cast<bool *>(data) = true;
+            }
+            return nullptr;
+        }, &finished);
+        if (!cat_stop()) {
+            std::exit(2);
+        }
+        if (!finished) {
+            std::exit(3);
+        }
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+
+/* Children that keep waiting for each other in turns must all be drained before
+ * the runtime shuts down. */
+TEST(cat_coroutine, stop_then_shutdown_with_children_that_wait_all_repeatedly)
+{
+    ASSERT_EXIT({
+        start_coroutine_death_watchdog();
+        int rounds = 0;
+        for (int n = 0; n < 2; n++) {
+            cat_coroutine_run(nullptr, [](cat_data_t *data) -> cat_data_t * {
+                for (int round = 0; round < 3; round++) {
+                    if (cat_coroutine_wait_all() && cat_time_msleep(5) == 0) {
+                        (*static_cast<int *>(data))++;
+                    }
+                }
+                return nullptr;
+            }, &rounds);
+        }
+        if (!cat_stop()) {
+            std::exit(2);
+        }
+        if (rounds != 6) {
+            std::exit(3);
+        }
+        if (!cat_runtime_shutdown_all()) {
+            std::exit(4);
+        }
+        std::exit(0);
+    }, testing::ExitedWithCode(0), "");
+}
+
+/* All waiters are woken in one round: the first one can depend on what a later
+ * one does next, so holding the later one back would deadlock both. */
+TEST(cat_coroutine, woken_waiters_can_depend_on_each_other)
+{
+    ASSERT_EXIT({
+        start_coroutine_death_watchdog();
+        cat_channel_t channel;
+        int received = 0;
+        if (cat_channel_create(&channel, 0, sizeof(int), nullptr) == nullptr) {
+            std::exit(2);
+        }
+        co([&] {
+            if (!cat_coroutine_wait_all() || !cat_channel_pop(&channel, &received, CAT_TIMEOUT_FOREVER)) {
+                std::exit(3);
+            }
+        });
+        co([&] {
+            int data = 42;
+            if (!cat_coroutine_wait_all() || !cat_channel_push(&channel, &data, CAT_TIMEOUT_FOREVER)) {
+                std::exit(4);
+            }
+        });
+        if (!cat_coroutine_wait_all()) {
+            std::exit(5);
+        }
+        if (received != 42) {
+            std::exit(6);
         }
         std::exit(0);
     }, testing::ExitedWithCode(0), "");
